@@ -679,6 +679,7 @@
             data-waveform-used="{{ e.esp_waveform_used or 0 }}"
             data-embedded="{{ e.embedded_label }}"
             data-corr="{{ e.flow_pressure_corr if e.flow_pressure_corr is not none else '' }}"
+            data-fall-rate="{{ (e.pump_off_fall_psi_s * pressure_factor)|round(2) if e.pump_off_fall_psi_s is not none else '' }}"
             data-sig-source="{{ e.signature_source or 'software' }}">
           <td class="hist-td hist-td-mono hist-td-time"><time data-ts="{{ e.start_ts or '' }}">{{ (e.start_ts or '')[:16] }}</time></td>
           <td class="hist-td">{{ fmt_duration(e.duration_seconds) }}</td>
@@ -722,7 +723,7 @@
               <span class="pill pill-green">{{ e.fixture_display_name }}</span>
             {% elif e.matched_fixture_type %}
               {% set _via = e.matched_via or '' %}
-              <span class="pill pill-neutral" title="{% if _via == 'washer_cycle' %}Matched by washer cycle pattern — anchor fill plus same-peak top-offs/rinses{% elif _via == 'softener_session' %}Matched by water-softener regeneration (scheduled overnight cycle){% elif _via == 'zone_default' %}Zone-circuit default — long high-flow run on an irrigation circuit{% elif _via == 'fingerprint' %}Waveform fingerprint — this event's flow/pressure trace closely matches an event you labeled{% elif _via == 'label_twin' %}Below what the meter can measure, but it matches draws you labeled, so it counts as real use{% elif _via.startswith('rule_') %}Matched by structural rule (volume/duration/pressure shape){% else %}Auto-matched from your labels{% endif %}">~ {{ fixture_type_labels.get(e.matched_fixture_type, e.matched_fixture_type | replace('_',' ') | title) }}</span>
+              <span class="pill pill-neutral" title="{% if _via == 'washer_cycle' %}Matched by washer cycle pattern — anchor fill plus same-peak top-offs/rinses{% elif _via == 'softener_session' %}Matched by water-softener regeneration (scheduled overnight cycle){% elif _via == 'zone_default' %}Zone-circuit default — long high-flow run on an irrigation circuit{% elif _via == 'fingerprint' %}Waveform fingerprint — this event's flow/pressure trace closely matches an event you labeled{% elif _via == 'label_twin' %}Below what the meter can measure, but it matches draws you labeled, so it counts as real use{% elif _via == 'fall_rate' %}Before the pump started, pressure fell at the rate of draws you labeled — the usual comparison could not name it, or named a fixture that never falls this slowly{% elif _via.startswith('rule_') %}Matched by structural rule (volume/duration/pressure shape){% else %}Auto-matched from your labels{% endif %}">~ {{ fixture_type_labels.get(e.matched_fixture_type, e.matched_fixture_type | replace('_',' ') | title) }}</span>
             {% elif e.suggested_type %}
               <span class="pill pill-neutral" title="{{ (e.suggested_confidence * 100)|int }}% confidence">{{ fixture_type_labels.get(e.suggested_type, e.suggested_type | replace('_',' ') | title) }}</span>
             {% else %}
@@ -840,6 +841,8 @@
         <dt>Other valve</dt>   <dd id="emd-other-valve"></dd>
         <dt title="How the flow tracked line pressure during this event. Strongly negative = normal demand (running water pulls pressure down). Positive = the flow rode a rise in city pressure — the signal behind the automatic 'not real use' call on small bursts.">Flow–pressure corr.</dt>
                                <dd id="emd-corr"></dd>
+        <dt title="How fast pressure fell in the first seconds, before the booster pump started. A fixed-valve appliance (humidifier, ice maker) falls at nearly the same rate every time.">Pump-off fall</dt>
+                               <dd id="emd-fall-rate"></dd>
         <dt>Sig. source</dt>   <dd id="emd-sig-source"></dd>
       </dl>
     </details>
@@ -1465,6 +1468,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const corrV = parseFloat(d.corr);
     document.getElementById('emd-corr').textContent =
       Number.isFinite(corrV) ? (corrV > 0 ? '+' : '') + corrV.toFixed(2) : '—';
+
+    document.getElementById('emd-fall-rate').textContent =
+      d.fallRate ? `${d.fallRate} ${pressUnit}/s` : '—';
 
     document.getElementById('emd-sig-source').textContent = d.sigSource || 'software';
 

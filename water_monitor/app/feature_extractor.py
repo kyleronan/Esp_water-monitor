@@ -258,6 +258,9 @@ VOLUME_ENVELOPE_PERCENTILE   = 0.95
 VOLUME_ENVELOPE_WINDOW_S     = 5.0
 FIXTURE_CYCLE_PERIOD_MAX_S   = 30.0
 MAX_WAVEFORM_BINS            = 1000
+# The firmware's waveform_capture interval is 20 ms: ~50 Hz, NOT 200 Hz (that
+# is the pressure ADC read loop). A renderer divides by this value.
+ESP_CAPTURE_HZ               = 50.0
 
 # Points in the stored flow/pressure shape signatures (events.flow_signature_json
 # / pressure_signature_json). At 64 pts a 45-min shower gets one point per ~42 s
@@ -1350,7 +1353,8 @@ def apply_pinned_verdict(features: dict) -> bool:
 def _finalize_derived_verdicts(features: dict, calib=None,
                                min_flow_lpm: float = 0.15,
                                pump_gates: bool = False,
-                               floor_twins: Sequence[dict] = ()) -> None:
+                               floor_twins: Sequence[dict] = (),
+                               fall_bands=None) -> None:
     """Single source of truth for the artifact verdicts and their dependent fields.
 
     Recomputes IN PLACE from the CURRENT values in ``features``: the artifact
@@ -1367,7 +1371,8 @@ def _finalize_derived_verdicts(features: dict, calib=None,
     (``user_classified`` == 1) are skipped — their category flags are
     authoritative and must never be auto-overridden. ``floor_twins`` are the
     home's labelled below-floor draws (``label_twins.load_exemplars``); a draw
-    matching them is not zeroed.
+    matching them is not zeroed, nor is one whose pump-off fall rate sits in a
+    ``fall_bands`` band (``fall_rate.load_bands``).
     """
     # hydraulic_resistance must track the CURRENT ΔP: ESP enrichment overwrites
     # pressure_delta_psi AFTER extract_features computed the ratio (1,324 stale
@@ -1512,8 +1517,11 @@ def _finalize_derived_verdicts(features: dict, calib=None,
             true_avg_flow_lpm=features.get("true_avg_flow_lpm"),
             peak_flow_lpm=features.get("peak_flow_lpm"))
         # A draw matching the home's own labelled below-floor fixture is real,
-        # exactly as a label on it would make it.
+        # exactly as a label on it would make it — and so is one that emptied
+        # the pipes at a labelled fixture's own fall rate (a fill that ends
+        # before the pump starts registers as a sliver; fall_rate.py).
         and not twin_type(features, floor_twins)
+        and not (fall_bands is not None and fall_bands.hit(features))
     )
     # Pressure-silent flow: validly-metered flow with NO supply
     # response — physically impossible as a real draw (see constants block).
@@ -1939,17 +1947,20 @@ def rejudge_below_floor(conn: sqlite3.Connection,
     zeroed + excluded regardless of ΔP, volume or duration: the reading is
     outside the meter's valid regime (see the registration-floor constants) —
     unless it matches the home's own labelled below-floor draws
-    (``label_twins``). BIDIRECTIONAL: a flagged row the rule no longer matches
+    (``label_twins``) or fell at a labelled fixture's pump-off rate
+    (``fall_rate``). BIDIRECTIONAL: a flagged row the rule no longer matches
     (an old triple-gate dribble, or a new label twin) is un-flagged and its raw
     volume restored through the same ledger chokepoint, and a row that stops
     matching is re-zeroed. Idempotent in both directions. Rows that flip are
     released for re-classification, which names a twin. Commits.
     """
+    from .fall_rate import NO_BANDS, load_bands
     from .label_twins import load_exemplars
     out = {"flagged": 0, "restored": 0}
     if not _events_has_column(conn, "is_low_flow_dribble"):
         return out
     has_af = _events_has_column(conn, "true_avg_flow_lpm")
+    has_fall = _events_has_column(conn, "steady_flow_top_lpm")
     uft_guard = (_NO_USER_FIXTURE_TYPE_SQL
                  if _events_has_column(conn, "user_fixture_type") else "")
     # Loose SQL prefilter (1.2 covers both class floors); the canonical
@@ -1966,7 +1977,8 @@ def rejudge_below_floor(conn: sqlite3.Connection,
         "       COALESCE(user_ignored, 0) AS ui, "
         "       COALESCE(is_low_flow_dribble, 0) AS dr, "
         "       COALESCE(volume_litres_effective, volume_litres, 0) AS veff"
-        + (", true_avg_flow_lpm" if has_af else "") +
+        + (", true_avg_flow_lpm" if has_af else "")
+        + (", pump_off_fall_psi_s, steady_flow_top_lpm" if has_fall else "") +
         " FROM events WHERE 1=1 "
         + (" AND circuit = ?" if circuit else "")
         + _NOT_USER_CLASSIFIED_SQL + uft_guard + _LEAK_REFILL_GUARD_SQL
@@ -1974,6 +1986,7 @@ def rejudge_below_floor(conn: sqlite3.Connection,
         f"  AND (COALESCE(is_low_flow_dribble, 0) = 1 OR {sub_floor})",
         (circuit,) if circuit else ()).fetchall()
     twins: Dict[str, list] = {}
+    bands: Dict[str, Any] = {}
     released: List[str] = []
     litres_zeroed = 0.0
     dr_days: set = set()
@@ -1981,13 +1994,15 @@ def rejudge_below_floor(conn: sqlite3.Connection,
         circ = row["circuit"]
         if circ not in twins:
             twins[circ] = load_exemplars(conn, circ)
+            bands[circ] = load_bands(conn, circ) if has_fall else NO_BANDS
         below = (_detect_low_flow_dribble(
                     row["volume_litres"], row["avg_flow_lpm"],
                     row["pressure_delta_psi"],
                     min_flow_lpm=_circuit_min_flow(conn, circ),
                     true_avg_flow_lpm=(row["true_avg_flow_lpm"] if has_af else None),
                     peak_flow_lpm=row["peak_flow_lpm"])
-                 and not twin_type(dict(row), twins[circ]))
+                 and not twin_type(dict(row), twins[circ])
+                 and not bands[circ].hit(dict(row)))
         if below and (not row["dr"] or float(row["veff"] or 0.0) > 0.0):
             with transaction(conn):
                 conn.execute(
@@ -2921,13 +2936,10 @@ def _persist_waveform(
     """
     # Per-channel source count + (fixed-rate) sample frequency let a renderer
     # build an honest time axis; hz stays NULL for the event-driven software
-    # series, whose spacing has no recoverable axis.
-    # ~50 Hz, NOT 200 Hz: the firmware's waveform_capture interval is 20 ms
-    # (the function-local _SAMPLE_MS in event_waveform.py — not an importable
-    # event_detector attribute); 200 Hz is the pressure ADC read loop. A
-    # renderer divides by this value, so 200 drew every ESP waveform 4x
-    # time-compressed.
-    _ESP_HZ = 50.0
+    # series, whose spacing has no recoverable axis. ESP_CAPTURE_HZ mirrors the
+    # function-local _SAMPLE_MS in event_waveform.py (not importable); 200
+    # once drew every ESP waveform 4x time-compressed.
+    _ESP_HZ = ESP_CAPTURE_HZ
     flow_hz = press_hz = None
     if _wf_full_res_usable(esp_record):
         flow_readings = esp_record.full_flow
@@ -3828,6 +3840,20 @@ def _enrich_from_waveform(
                 _press_sig_overridden = True
                 any_wf_used = True
 
+    # Pump-off fall rate (fall_rate.py) at full detail, under the gate
+    # _persist_waveform stores captures by. Up to MAX_WAVEFORM_BINS samples the
+    # stored bins are these samples, so the backfill reads the same number.
+    if _wf_full_res_usable(record) and record.full_pressure:
+        from .fall_rate import fall_rate_from_series
+        from .steady_flow import steady_flow
+        features["pump_off_fall_psi_s"] = fall_rate_from_series(
+            record.full_pressure, ESP_CAPTURE_HZ,
+            features.get("pre_event_pressure_psi"))
+        # And the steady flow where the meter reads it (steady_flow.py).
+        features["steady_flow_lpm"], features["steady_flow_top_lpm"] = (
+            steady_flow(record.full_flow, record.full_pressure,
+                        1.0 / ESP_CAPTURE_HZ))
+
     # Rise-phantom discriminator recomputed from the firmware arrays — same
     # train-on-a-hole gate as the signatures: a lossy/partial waveform must
     # never overwrite the software-computed correlation. The firmware pair is
@@ -3905,6 +3931,9 @@ _WF_UPGRADE_COLUMNS = (
     # Edge signatures, recomputed from the firmware flow array under the same
     # quality gate as flow_signature_json.
     "onset_signature_json", "offset_signature_json",
+    # Read off the full-res capture this path brings in (fall_rate.py,
+    # steady_flow.py).
+    "pump_off_fall_psi_s", "steady_flow_lpm", "steady_flow_top_lpm",
 )
 
 

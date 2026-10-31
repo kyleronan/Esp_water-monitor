@@ -137,8 +137,10 @@ def recompute_volume_and_active_flow(
 
     from .label_twins import load_exemplars
 
+    from .fall_rate import load_bands
     _acal = load_artifact_calibration(conn, circuit) or None
     _twins = load_exemplars(conn, circuit)
+    _bands = load_bands(conn, circuit)
     stamp = (now or datetime.now(timezone.utc)).isoformat()
     rows = conn.execute(
         "SELECT id, start_ts, end_ts, duration_seconds, pressure_delta_psi, "
@@ -147,7 +149,8 @@ def recompute_volume_and_active_flow(
         "       degraded_supply, is_composite, user_classified, user_ignored, "
         "       is_pressure_restoration_phantom, is_cross_talk, is_low_flow_dribble, "
         "       excluded_from_training, match_rejection_reason, user_fixture_type, "
-        "       verdict_pin, verdict_pin_veff, "
+        "       verdict_pin, verdict_pin_veff, pump_off_fall_psi_s, "
+        "       steady_flow_top_lpm, "
         "       hourly_volume_applied_litres, hourly_volume_applied_bucket "
         "FROM events WHERE circuit = ? ORDER BY start_ts",
         (circuit,),
@@ -245,13 +248,17 @@ def recompute_volume_and_active_flow(
                 # single-event verdicts; it cannot re-derive a cross-event one).
                 "verdict_pin": r["verdict_pin"],
                 "verdict_pin_veff": r["verdict_pin_veff"],
+                # The fall-rate band keeps a below-floor fill real (fall_rate).
+                "start_ts": r["start_ts"],
+                "pump_off_fall_psi_s": r["pump_off_fall_psi_s"],
+                "steady_flow_top_lpm": r["steady_flow_top_lpm"],
             }
             try:
                 _pump = _pga(conn, circuit)
             except Exception:
                 _pump = False
             _finalize_derived_verdicts(feat, _acal, pump_gates=_pump,
-                                       floor_twins=_twins)
+                                       floor_twins=_twins, fall_bands=_bands)
             eff = feat["volume_litres_effective"]
             method = feat["volume_estimation_method"]
 

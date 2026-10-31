@@ -5310,10 +5310,13 @@ def match_event_to_signature_knn(
     conn: sqlite3.Connection,
     circuit: str,
     event_features: Dict[str, Any],
+    exclude: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """THE fixture-type matcher: inverse-distance weighted k-NN over the
     circuit's labelled, non-excluded events, skewed features log-compressed
-    (``_knn_transform``), votes weighted ``1/(distance+eps)``.
+    (``_knn_transform``), votes weighted ``1/(distance+eps)``. ``exclude``
+    drops one type's labels from every tier: the answer once that type has
+    been ruled out.
 
     Abstains (``None``) below ``_SIGNATURE_KNN_MIN_TOTAL_LABELS`` labelled
     events, when no class has ``_SIGNATURE_KNN_MIN_LABELS_PER_CLASS`` members,
@@ -5329,7 +5332,7 @@ def match_event_to_signature_knn(
         out = []
         for r in rows:
             t = _canonical_fixture_type(r["user_fixture_type"])
-            if t:
+            if t and t != exclude:
                 out.append((t, r))
         return out
 

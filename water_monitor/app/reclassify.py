@@ -312,7 +312,8 @@ def _new_reclassify_counters() -> Dict[str, Any]:
             # used to be logged as "via rules", hiding TinyModel, fingerprint
             # and k-NN-invariant hits in the one line that says which tier did
             # the work.
-            "tinymodel_matched": 0, "fingerprint_matched": 0, "knn_matched": 0}
+            "tinymodel_matched": 0, "fingerprint_matched": 0, "knn_matched": 0,
+            "fall_rate_matched": 0}
 
 
 def _match_bucket(via: Optional[str]) -> str:
@@ -325,6 +326,8 @@ def _match_bucket(via: Optional[str]) -> str:
         return "fingerprint_matched"
     if via in ("knn", "knn_invariant"):
         return "knn_matched"
+    if via == "fall_rate":
+        return "fall_rate_matched"
     return "rule_matched"          # rule_*, washer_cycle, dishwasher_cycle, composite
 
 
@@ -516,6 +519,9 @@ def _reclassify_prepare(conn: sqlite3.Connection, circuit: str, ha_tz=None,
     from .feature_extractor import _circuit_min_flow
     from .label_twins import load_exemplars
     _floor_twins = load_exemplars(conn, circuit)
+    # The pump-off fall-rate bands, once per pass (fall_rate).
+    from .fall_rate import load_bands as _load_fall_bands
+    _fall_bands = _load_fall_bands(conn, circuit)
 
     where = "WHERE circuit = ? AND user_fixture_type IS NULL"
     qparams: list = [circuit]
@@ -574,7 +580,9 @@ def _reclassify_prepare(conn: sqlite3.Connection, circuit: str, ha_tz=None,
          "active_flow_segment_count",
          # the label-twin match (label_twins)
          "duration_seconds", "volume_litres", "avg_flow_lpm",
-         "true_avg_flow_lpm", "peak_flow_lpm", "pressure_delta_psi")
+         "true_avg_flow_lpm", "peak_flow_lpm", "pressure_delta_psi",
+         "pump_off_fall_psi_s", "steady_flow_top_lpm",  # fall_rate.FallBands
+         "flow_plateau_lpm")             # a model input (tinymodel.FEATURES)
         + qfeats + _SCORE_COLS))
     # With a budget, take one slice (``_backlog_split``) and leave the rest for
     # the next pass. The subquery picks the slice; the outer ORDER BY start_ts
@@ -625,6 +633,7 @@ def _reclassify_prepare(conn: sqlite3.Connection, circuit: str, ha_tz=None,
         "fp_library":         _fp_library,
         "toilet_cap":         _toilet_cap,
         "floor_twins":        _floor_twins,
+        "fall_bands":         _fall_bands,
         "min_flow":           _circuit_min_flow(conn, circuit),
         "baselines":          _baselines,
         "sens":               _sens,
@@ -659,6 +668,7 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
     from .anomaly_baseline import (inert_verdict, is_judged, load_usage_baselines,
                                    score_event_anomaly)
     from .label_twins import twin_for
+    from .fall_rate import BIGGER_FLOW as _BIGGER_FLOW, next_best as _next_best
 
     softener_ids   = ctx["softener_ids"]
     washer_ids     = ctx["washer_ids"]
@@ -671,6 +681,7 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
     _fp_library    = ctx["fp_library"]
     _toilet_cap    = ctx["toilet_cap"]
     _floor_twins   = ctx.get("floor_twins", [])
+    _fall_bands    = ctx.get("fall_bands")
     _min_flow      = ctx.get("min_flow", 0.15)
     # Re-read per chunk (a cache hit when nothing changed): a verdict landing
     # mid-pass rewrites the user-taught keys and invalidates the cache, and a
@@ -684,6 +695,7 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
     _stamp_before  = ctx["stamp_before_ts"]
     _absent        = ctx.get("absent_types", frozenset())
     absent_withheld  = counters.setdefault("absent_withheld", {})
+    fall_vetoes      = counters.setdefault("fall_vetoes", {})
 
     scanned          = counters["scanned"]
     matched          = counters["matched"]
@@ -692,6 +704,7 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
     tinymodel_matched   = counters.get("tinymodel_matched", 0)
     fingerprint_matched = counters.get("fingerprint_matched", 0)
     knn_matched         = counters.get("knn_matched", 0)
+    fall_rate_matched   = counters.get("fall_rate_matched", 0)
     cleared          = counters["cleared"]
     abstained        = counters["abstained"]
     changed          = counters["changed"]
@@ -818,6 +831,25 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
                         else "knn_invariant"
                         if hit.get("match_source") == "invariant_features"
                         else "knn")
+            # Pump-off fall rate, after the full comparison, as live
+            # (fall_rate.py): a banded type must fit the home's labelled draws
+            # or it is dropped. When a bigger flow ran in the same event, the
+            # draw that used more water gets the credit: the k-NN's answer
+            # without the banded type, which the toilet veto below still checks.
+            _fr = dict(r) if _fall_bands is not None else None
+            if _fr is not None:
+                why = _fall_bands.veto(_fr, new_type)
+                if why:
+                    _vetoed, _was = new_type, new_via
+                    new_type, new_via = (
+                        _next_best(conn, circuit, feats, _vetoed)
+                        if why == _BIGGER_FLOW else (None, None))
+                    log.debug("[%s] event %s: %s match (%s) vetoed — %s; now %s",
+                              circuit, r["id"], _vetoed, _was, why, new_type)
+                    _k = f"{_vetoed} {why}" + (
+                        f" → {new_type or 'unnamed'}"
+                        if why == _BIGGER_FLOW else "")
+                    fall_vetoes[_k] = fall_vetoes.get(_k, 0) + 1
             # Toilet physics veto: whatever tier proposed 'toilet' (rule /
             # fingerprint / k-NN), the event must be physically able to BE a
             # flush. Vetoed → abstain (never re-guess another type).
@@ -839,6 +871,11 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
                     veto_counts[why.split(" (")[0]] = (
                         veto_counts.get(why.split(" (")[0], 0) + 1)
                     new_type, new_via = None, None
+            # Then an abstain, or a fixture whose labelled draws never fall
+            # this slowly, goes to the band's type.
+            if _fr is not None and (
+                    _fall := _fall_bands.settle(_fr, new_type)):
+                new_type, new_via = _fall, "fall_rate"
         # Fixture checklist: a type the home says it lacks is never named,
         # whatever tier proposed it — the verdict is withheld (an abstain,
         # which reads as Other), never re-guessed, until the box is ticked
@@ -898,6 +935,8 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
                 fingerprint_matched += 1
             elif _b == "knn_matched":
                 knn_matched += 1
+            elif _b == "fall_rate_matched":
+                fall_rate_matched += 1
             else:
                 rule_matched += 1
         else:
@@ -934,6 +973,7 @@ def _reclassify_chunk_sync(conn: sqlite3.Connection, circuit: str, rows: list,
                     tinymodel_matched=tinymodel_matched,
                     fingerprint_matched=fingerprint_matched,
                     knn_matched=knn_matched,
+                    fall_rate_matched=fall_rate_matched,
                     cleared=cleared, abstained=abstained, changed=changed)
 
 
@@ -985,6 +1025,7 @@ def _reclassify_finalize(conn: sqlite3.Connection, circuit: str,
         "events_tinymodel_matched": counters.get("tinymodel_matched", 0),
         "events_fingerprint_matched": counters.get("fingerprint_matched", 0),
         "events_knn_matched": counters.get("knn_matched", 0),
+        "events_fall_rate_matched": counters.get("fall_rate_matched", 0),
         "events_cleared": cleared,
         "events_abstained": abstained,
         # Rows whose verdict actually differed from the stored one. The pass's
@@ -1001,10 +1042,11 @@ def _reclassify_finalize(conn: sqlite3.Connection, circuit: str,
     }
     log.info(
         "[%s] reclassify: trained %d signature(s); scanned %d unlabelled "
-        "event(s) → %d matched (%d via rules, %d model, %d fingerprint, %d k-NN, "
-        "%d softener), %d abstained (%d stale cleared) — %d verdict(s) CHANGED, "
-        "%d re-promoted composite",
+        "event(s) → %d matched (%d via rules, %d fall rate, %d model, "
+        "%d fingerprint, %d k-NN, %d softener), %d abstained (%d stale "
+        "cleared) — %d verdict(s) CHANGED, %d re-promoted composite",
         circuit, signatures_trained, scanned, matched, rule_matched,
+        counters.get("fall_rate_matched", 0),
         counters.get("tinymodel_matched", 0), counters.get("fingerprint_matched", 0),
         counters.get("knn_matched", 0), softener_matched, abstained,
         cleared, changed, embedded_other,
@@ -1039,6 +1081,12 @@ def _reclassify_finalize(conn: sqlite3.Connection, circuit: str,
         log.info("[%s] toilet vetoes: %s (per-event detail at DEBUG)",
                  circuit, "; ".join(f"{n}× {why}" for why, n
                                     in sorted(veto_counts.items(),
+                                              key=lambda kv: -kv[1])))
+    fall_vetoes = counters.get("fall_vetoes") or {}
+    if fall_vetoes:
+        log.info("[%s] fall-rate vetoes: %s (per-event detail at DEBUG)",
+                 circuit, "; ".join(f"{n}× {why}" for why, n
+                                    in sorted(fall_vetoes.items(),
                                               key=lambda kv: -kv[1])))
     if absent_withheld:
         log.info("[%s] fixture checklist: %d verdict(s) withheld — %s (not in "

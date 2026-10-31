@@ -494,6 +494,43 @@ of: volume < 2.8 L (`TOILET_MIN_FLUSH_L`, below the smallest flush ever made); v
 30.5 L, each ×1.15); peak < 3.0 L/min (`TOILET_VETO_MIN_PK_LPM`); or > 2 active flow segments (a cistern
 refill is one continuous segment). These are structural constants, never per-home calibrated.
 
+**Pump-off fall rate (dev65) — after the comparison (10d–10g), around the toilet veto, before the
+checklist.** Not for softener, cycle or twin verdicts, nor excluded rows. `pump_off_fall_psi_s` is the
+psi/s fallen before a booster pump starts: least squares from 1 to 7 psi below the settled pressure,
+read off the 50 Hz ESP capture (live at full detail; the backfill reads the stored bins, too coarse
+to rate a draw over 20 s). Per circuit, from the home's own human labels in the current supply
+regime, `fall_rate.load_bands` fits: a **band** for a type whose labels agree (≥12 rated, p10–p90
+within 20% of the median, padded 8%, ≥95% of in-band labelled rates its own, overlapping bands both
+dropped), with a flow cap of 1.5× its p99 top steady level (`steady_flow_top_lpm`, below), read
+from every label of the type, rated or not (a drain cycle often starts with the pump already
+running, so it has no rate); and a **range** (min–max labelled rate, padded 20%) for every type with
+≥12 rated labels. No size cap: a fixture with no fixed fill (a bypass humidifier, a steam unit's
+drain cycle) runs as long as it runs. Then, in order: **veto**, before the toilet veto — a banded
+type (today the humidifier) proposed by any tier is dropped when its rate is >15% outside the band
+(an abstain, never re-guessed), or when its top steady level is over the cap: a bigger draw ran in
+the same event (a tap opened after the pump started leaves the humidifier's fall but the tap's
+flow), and the one that used more water gets the credit — `fall_rate.next_best` re-asks the k-NN
+with the banded type's labels left out (`exclude=`), under the lone-cycle guard, and the toilet veto
+still checks its answer;
+**settle**, after the toilet veto — an abstain, or a verdict whose range rules this rate out,
+becomes the band's type (`matched_via='fall_rate'`) when the draw is in exactly one band and under
+its cap. A type with too few rated labels is never overruled.
+
+*Steady flow (`steady_flow.py`, migration 20260909).* The plateau (`flow_plateau_lpm`) misreads a
+low-flow draw on a booster pump: pump off, the meter sees only the upstream share of the water the
+pipes give up (about half); at the restart it reads the pump refilling the pipes beyond it (3–6
+L/min for a few seconds, often after the fixture has shut); and the pulse meter repeats its last
+rate. `steady_flow_lpm` reads only samples where that store's flow (11.4 mL/psi × dP/dt over 2 s) is
+under a quarter of the meter's reading, after trimming the repeated tail: the upper-half median, NULL
+under 2 s trusted or when the trusted p90 is over 4× the p10 with 2 s near each (two fixtures in one
+draw). `steady_flow_top_lpm` is the trusted p90, kept for two-level draws. Read live off the 50 Hz
+capture and backfilled from the stored bins (identical up to 1000 samples). Measured on 394 labelled
+captures: big fixtures keep their plateau (2 of 225 move >20%), humidifier draws read 0.82–1.32
+(plateau 0.40–2.18), 48 of 82 too short to read. Only the fall-rate checks use it; the model and the
+dishwasher-cycle plateau floor (whose 1.0 L/min cut relies on the halved pump-off reading) stay on
+`flow_plateau_lpm` until each is re-measured. Step 7j asks the same bands before
+zeroing, so a fill that ended before the pump started (a sliver on the meter) is kept real.
+
 **Fixture checklist (dev59) — post-filter on *every* verdict.** Settings → Dev Tools lists the
 fixtures the home has (`home_profile.fixture_presence`, resolved by `fixtures.resolve_fixture_presence`;
 the softener row mirrors `has_water_softener`). A type the home unticks is withheld after the toilet

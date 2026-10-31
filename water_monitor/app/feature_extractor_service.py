@@ -38,6 +38,8 @@ from .feature_extractor import (
     log,
 )
 from .config import DB_PATH, pump_gates_active, pump_gates_active as _pga
+from .fall_rate import BIGGER_FLOW, load_bands as load_fall_bands
+from .fall_rate import next_best as next_best_fixture
 from .label_twins import twin_for_event
 from .database import (
     drain_daily_summary_dirty,
@@ -304,7 +306,15 @@ class FeatureExtractor:
         through the write lock on its OWN connection (never the shared one)."""
 
         def _job(conn):
-            return _late_waveform_upgrade_job(conn, circuit, record)
+            eid = _late_waveform_upgrade_job(conn, circuit, record)
+            # The capture brings the fall rate; a fill the floor rule zeroed
+            # before it arrived may sit in a labelled band (fall_rate.py).
+            if eid is not None and conn.execute(
+                    "SELECT 1 FROM events WHERE id = ? AND is_low_flow_dribble = 1 "
+                    "AND pump_off_fall_psi_s IS NOT NULL", (eid,)).fetchone():
+                from .feature_extractor import rejudge_below_floor
+                rejudge_below_floor(conn, circuit)
+            return eid
 
         try:
             upgraded_id = await run_isolated_write(DB_PATH, _job)
@@ -360,7 +370,7 @@ class FeatureExtractor:
 
     def _verdict_inputs_sync(self, circuit) -> dict:
         """Frozen artifact calibration + pump-gate state + labelled below-floor
-        draws (label_twins)."""
+        draws (label_twins) + the pump-off fall-rate bands (fall_rate)."""
         from .artifact_calibration import load_artifact_calibration
         from .label_twins import load_exemplars
         acal = load_artifact_calibration(self._db, circuit)
@@ -368,8 +378,10 @@ class FeatureExtractor:
             pump = pump_gates_active(self._db, circuit)
         except Exception:
             pump = False
+        from .fall_rate import load_bands
         return {"acal": acal or None, "pump": pump,
-                "twins": load_exemplars(self._db, circuit)}
+                "twins": load_exemplars(self._db, circuit),
+                "fall_bands": load_bands(self._db, circuit)}
 
     def _post_store_sync(self, event, features: dict, wf_record, wf_applied,
                          is_new_event) -> None:
@@ -608,7 +620,8 @@ class FeatureExtractor:
                 _finalize_derived_verdicts(features, _acal or None,
                                            min_flow_lpm=min_flow_lpm,
                                            pump_gates=_pump,
-                                           floor_twins=_vi["twins"])
+                                           floor_twins=_vi["twins"],
+                                           fall_bands=_vi["fall_bands"])
 
             # Atomic upsert + hourly_volume update. Uses
             # volume_litres_effective (which is volume_litres for healthy
@@ -1423,6 +1436,37 @@ class FeatureExtractor:
                     circuit, e,
                 )
 
+        # Pump-off fall rate, after the full comparison (fall_rate.py): a
+        # banded type (the humidifier) must fit the home's labelled draws or
+        # it is dropped, like the toilet veto. When a bigger flow ran in the
+        # same event, the draw that used more water gets the credit: the k-NN's
+        # answer without the banded type, which the toilet veto still checks.
+        # Cycle, softener and twin verdicts are context, not comparison.
+        _bands = None
+        if (matched_via not in ("softener_session", "washer_cycle",
+                                "dishwasher_cycle", "label_twin")
+                and not features.get("excluded_from_training")):
+            try:
+                _bands = load_fall_bands(self._db, circuit)
+                why = _bands.veto(features, matched_fixture_type)
+                if why:
+                    _vetoed, _was = matched_fixture_type, matched_via
+                    matched_fixture_type, matched_via = (
+                        next_best_fixture(self._db, circuit, features, _vetoed)
+                        if why == BIGGER_FLOW else (None, None))
+                    log.info("[%s] event %s: %s match (%s) vetoed — %s "
+                             "(fall=%s psi/s, vol=%s L, top steady=%s lpm); "
+                             "now %s",
+                             circuit, event_id, _vetoed, _was, why,
+                             features.get("pump_off_fall_psi_s"),
+                             features.get("volume_litres"),
+                             features.get("steady_flow_top_lpm"),
+                             matched_fixture_type or "unnamed")
+            except Exception as e:
+                _bands = None
+                log.warning("[%s] fall-rate step failed (non-fatal): %s",
+                            circuit, e)
+
         # Toilet physics veto: whatever tier proposed 'toilet' (rule /
         # fingerprint / k-NN), the event must be physically able to BE a single
         # cistern refill — hard volume floor, era-capped ceiling (EPA flush
@@ -1442,6 +1486,17 @@ class FeatureExtractor:
                     matched_fixture_type, matched_via = None, None
             except Exception as e:
                 log.warning("[%s] toilet physics veto failed (non-fatal): %s",
+                            circuit, e)
+
+        # Then an abstain, or a fixture whose labelled draws never fall this
+        # slowly, goes to the band's type.
+        if _bands is not None:
+            try:
+                _fall = _bands.settle(features, matched_fixture_type)
+                if _fall:
+                    matched_fixture_type, matched_via = _fall, "fall_rate"
+            except Exception as e:
+                log.warning("[%s] fall-rate step failed (non-fatal): %s",
                             circuit, e)
 
         # Fixture checklist: never name a fixture this home says it lacks.

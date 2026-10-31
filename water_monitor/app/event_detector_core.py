@@ -499,6 +499,9 @@ class CircuitEventDetector:
         self.pump_fail_cb: Optional[Callable[[str, float, str], None]] = None
 
         self._pressure_buf: Deque[float] = deque(maxlen=self.PRESSURE_BUFFER_SIZE)
+        # Which start suppression (if any) the current over-threshold run has
+        # already logged — see on_pressure_fast.
+        self._start_suppressed: Optional[str] = None
         # Per-sample arrival timestamps, kept exactly parallel to _pressure_buf
         # (same maxlen, appended/cleared together) — diagnostic use only.
         self._pressure_ts_buf: Deque[datetime] = deque(maxlen=self.PRESSURE_BUFFER_SIZE)
@@ -864,26 +867,37 @@ class CircuitEventDetector:
                     0.0 if self._settled_pressure_since is None
                     else (now - self._settled_pressure_since).total_seconds()
                 )
+                # Each suppression is logged once per episode (a run of
+                # samples past the threshold), not on every ~10 Hz sample:
+                # per-sample lines were >90% of a DEBUG log.
                 if stable_secs < self.PRESSURE_STABLE_DURATION_S:
-                    log.debug(
-                        "[%s] pressure drop %.1f PSI suppressed — baseline not yet stable "
-                        "(%.1fs < %.1fs required)",
-                        self.circuit, drop, stable_secs, self.PRESSURE_STABLE_DURATION_S,
-                    )
+                    if self._start_suppressed != "unstable":
+                        self._start_suppressed = "unstable"
+                        log.debug(
+                            "[%s] pressure drop %.1f PSI suppressed — baseline not "
+                            "yet stable (%.1fs < %.1fs required)",
+                            self.circuit, drop, stable_secs,
+                            self.PRESSURE_STABLE_DURATION_S,
+                        )
                 elif (self.pump_osc_gate_psi is not None
                         and self._minute_p2p(now) > self.pump_osc_gate_psi):
                     # Pump-mode oscillation gate: the supply is mid-sawtooth,
                     # so a pressure-only start here is a recharge artifact
                     # wrapper waiting to swallow a real draw. Flow starts are
                     # unaffected.
-                    log.debug(
-                        "[%s] pressure start suppressed — pump oscillation "
-                        "(60 s p2p %.1f > %.1f PSI gate)",
-                        self.circuit, self._minute_p2p(now),
-                        self.pump_osc_gate_psi,
-                    )
+                    if self._start_suppressed != "pump_osc":
+                        self._start_suppressed = "pump_osc"
+                        log.debug(
+                            "[%s] pressure start suppressed — pump oscillation "
+                            "(60 s p2p %.1f > %.1f PSI gate)",
+                            self.circuit, self._minute_p2p(now),
+                            self.pump_osc_gate_psi,
+                        )
                 else:
+                    self._start_suppressed = None
                     self._start_pressure_event(now, baseline, pressure)
+            else:
+                self._start_suppressed = None
         else:
             # Low-flow off-grace backstop: flow_rate can stop ticking at 0
             # during a dip, but the fast-pressure sensor keeps sampling, so a

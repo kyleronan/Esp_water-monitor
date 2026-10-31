@@ -37,7 +37,7 @@ _BASELINE_VERSION: int = 20260801
 # and STAYS that way — renumbering it would make the live databases it stamped
 # fail the _UPGRADEABLE_VERSIONS check below and be told to delete themselves.
 # THE NEXT MIGRATION IS 20260908.
-_CURRENT_VERSION: int = 20260907
+_CURRENT_VERSION: int = 20260909
 
 # Roles removed when the firmware switched waveform delivery from 5 chunked
 # text sensors to a single HA event (firmware 3.8.0). Old DBs may still carry
@@ -385,7 +385,10 @@ _REQUIRED_COLUMNS: tuple = (
     ('events'             , 'offset_signature_json'          ),
     ('events'             , 'onset_signature_json'           ),
     ('events'             , 'pressure_signature_json'        , 'pressure_signature_json'),
+    ('events'             , 'pump_off_fall_psi_s'            ),
     ('events'             , 'signature_source'               , 'signature_source'),
+    ('events'             , 'steady_flow_lpm'                ),
+    ('events'             , 'steady_flow_top_lpm'            ),
     ('events'             , 'true_avg_flow_lpm'              , 'true_avg_flow_lpm'),
     ('events'             , 'user_classified'                , 'user_classified'),
     ('events'             , 'user_ignored'                   , 'user_ignored'),
@@ -1918,6 +1921,46 @@ def _apply_sparkline_tier_cuts_table(conn: sqlite3.Connection) -> None:
     log.info("Migration 20260907: sparkline tier cuts table ready")
 
 
+def _apply_fall_rate(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260908 — the pump-off fall rate.
+
+    Adds ``events.pump_off_fall_psi_s``, then reads it off every stored 50 Hz
+    capture that has none yet
+    (fall_rate.backfill_from_waveforms — the same binning the live path reads,
+    so the numbers agree). Captures are purged after 60 days, so older draws
+    stay NULL. Additive and idempotent."""
+    _add_columns(conn, "events", (("pump_off_fall_psi_s", "REAL"),),
+                 if_table_exists=True)
+    conn.commit()
+    if (_has_table(conn, "events") and _has_table(conn, "event_waveforms")
+            and _has_column(conn, "event_waveforms", "press_src_hz")):
+        from .fall_rate import backfill_from_waveforms
+        examined, done = backfill_from_waveforms(conn)
+        log.info("Migration 20260908: fall rate read off %d of %d stored "
+                 "capture(s)", done, examined)
+    log.info("Migration 20260908: fall rate ready")
+
+
+def _apply_steady_flow(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260909 — the steady flow read where the meter
+    reads it (steady_flow.py).
+
+    Adds ``events.steady_flow_lpm`` and ``steady_flow_top_lpm``, then reads
+    them off every stored 50 Hz capture, as 20260908 does the fall rate.
+    Additive and idempotent."""
+    _add_columns(conn, "events", (("steady_flow_lpm", "REAL"),
+                                  ("steady_flow_top_lpm", "REAL")),
+                 if_table_exists=True)
+    conn.commit()
+    if (_has_table(conn, "events") and _has_table(conn, "event_waveforms")
+            and _has_column(conn, "event_waveforms", "press_src_hz")):
+        from .steady_flow import backfill_from_waveforms
+        examined, done = backfill_from_waveforms(conn)
+        log.info("Migration 20260909: steady flow read off %d of %d stored "
+                 "capture(s)", done, examined)
+    log.info("Migration 20260909: steady flow ready")
+
+
 # Ordered forward-migration chain, (introduced_in_version, apply_fn): a DB
 # stamped at V already HAS every step with introduced <= V and needs exactly
 # the steps with introduced > V, in this order. Every apply fn is idempotent,
@@ -1950,6 +1993,8 @@ _MIGRATIONS: tuple = (
     (20260905, _apply_fixture_presence_column),
     (20260906, _apply_review_card_table),
     (20260907, _apply_sparkline_tier_cuts_table),
+    (20260908, _apply_fall_rate),
+    (20260909, _apply_steady_flow),
 )
 
 # Versions a DB may legitimately be stamped with and still be upgradeable.

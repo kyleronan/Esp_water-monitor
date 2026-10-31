@@ -5,11 +5,28 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev64 — dev7/dev8 landed without a version bump; per-build detail is in
+dev1–dev65 — dev7/dev8 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
+- **A humidifier fill too small for the meter still counts** — at rest the
+  booster pump holds the pipes pressurised, and a draw empties them before the
+  pump starts, so the pressure falls at a rate set by that fixture's own flow.
+  A fixed appliance such as a humidifier falls at almost the same rate every
+  time. Once you have labelled a dozen of its draws, that rate is checked after
+  the usual comparison: a draw it could not name, or named as a fixture that
+  never falls that slowly, is named after it — including small fills that end
+  before the pump starts, which used to be set aside as too slow for the meter.
+  Like the toilet check, a humidifier verdict is dropped when the draw does not
+  fit your labelled fills. When a tap or another bigger draw ran alongside a
+  fill, the bigger one gets the credit; a long fill at the humidifier's own
+  flow stays a humidifier. The flow check reads only the stretches where the
+  pump is not refilling the pipes, so a short fill is no longer mistaken for
+  a bigger flow, and a draw with two fixtures in it has no steady flow rather
+  than a made-up one. Each event's technical details on
+  History show its pump-off fall. It needs the ESP's waveform capture, which the
+  add-on keeps for 60 days, so older draws have none.
 - **The review card asks about ten events a week, then goes away** — picked
   from the past seven days, only ones the app is under 80% sure of. Answering
   or ignoring one takes it off; nothing replaces it until next week's set.
@@ -481,6 +498,8 @@ makes the add-on survive that.
 
 ### Bug Fixes
 
+- The debug log notes a held-back pressure start once per episode, not about
+  ten times a second for up to a minute after every draw.
 - **Labelling no longer stalls the background re-check** — each label sent
   thousands of older draws back into the queue, so a new version's fixes never
   reached them while you labelled. A label now re-checks only its 200 most

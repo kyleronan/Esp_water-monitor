@@ -1139,7 +1139,8 @@ def _patch_event_sync(db, event_id: str, circuit: str, payload: dict) -> dict:
             log.exception("artifact revert on relabel failed (label saved)")
 
     # A label set on, or cleared from, a below-floor draw changes which zeroed
-    # draws are its twins (label_twins) — re-judge the circuit's below-floor
+    # draws are its twins (label_twins), and one on a draw with a fall rate can
+    # move the fall-rate bands (fall_rate) — re-judge the circuit's below-floor
     # rows so they flip in the same click.
     if "user_fixture_type" in payload:
         try:
@@ -1147,10 +1148,11 @@ def _patch_event_sync(db, event_id: str, circuit: str, payload: dict) -> dict:
             from ..label_twins import is_below_floor
             ev = db.execute(
                 "SELECT volume_litres, avg_flow_lpm, true_avg_flow_lpm, "
-                "       peak_flow_lpm, pressure_delta_psi "
+                "       peak_flow_lpm, pressure_delta_psi, pump_off_fall_psi_s "
                 "FROM events WHERE id = ? AND circuit = ?",
                 (event_id, circuit)).fetchone()
-            if ev and is_below_floor(dict(ev), _circuit_min_flow(db, circuit)):
+            if ev and (ev["pump_off_fall_psi_s"] is not None
+                       or is_below_floor(dict(ev), _circuit_min_flow(db, circuit))):
                 rejudge_below_floor(db, circuit)
         except Exception:
             log.exception("label-twin re-judge after relabel failed (label saved)")

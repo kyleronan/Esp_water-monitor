@@ -816,6 +816,16 @@ CREATE TABLE IF NOT EXISTS events (
     -- NULL, not 0 — a draw with no stored waveform has no plateau, and the
     -- model must read that as missing rather than as "ran at zero".
     flow_plateau_lpm                 REAL,
+    -- dev65 (migration 20260908): psi/s the pressure fell in the draw's first
+    -- seconds, before a booster pump started (fall_rate.py), read off the 50 Hz
+    -- ESP capture. NULL with no capture or no measurable pump-off fall.
+    pump_off_fall_psi_s              REAL,
+    -- dev65 (migration 20260909): the plateau read only where the pump's
+    -- refill of the pipes is under a quarter of the meter's reading
+    -- (steady_flow.py), and the trusted p90. Both NULL with no trusted
+    -- stretch; steady_flow_lpm alone NULL when two fixtures overlap.
+    steady_flow_lpm                  REAL,
+    steady_flow_top_lpm              REAL,
     -- Pressure transient features (migration 025)
     pressure_transient_energy        REAL DEFAULT 0,
     pressure_transient_duration_ms   REAL DEFAULT 0,
