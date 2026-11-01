@@ -5,7 +5,7 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev66 — dev7/dev8 landed without a version bump; per-build detail is in
+dev1–dev67 — dev7/dev8 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features

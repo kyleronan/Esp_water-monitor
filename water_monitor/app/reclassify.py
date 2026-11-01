@@ -92,6 +92,7 @@ def compute_verdict_stamp(conn: sqlite3.Connection, circuit: str) -> str:
     try:
         row = conn.execute(
             "SELECT has_water_softener, softener_circuit, "
+            "       softener_regen_start, softener_clock_utc_offset_min, "
             "       fingerprint_labeling_enabled, build_year, "
             "       epa_flush_cap_enabled, daily_summary_tz, fixture_presence "
             "FROM home_profile WHERE id = 1").fetchone()
