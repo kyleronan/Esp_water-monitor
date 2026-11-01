@@ -415,7 +415,8 @@ def _reclassify_prepare(conn: sqlite3.Connection, circuit: str, ha_tz=None,
     #    matched_fixture_type is cleared.
     from .event_rules import (detect_dishwasher_cycles,
                               detect_softener_sessions, detect_washer_cycles,
-                              get_home_timezone, parse_hhmm_to_minutes)
+                              get_home_timezone, parse_hhmm_to_minutes,
+                              softener_clock_tz)
     from .rule_calibration import load_rule_calibration
 
     # Frozen per-home rule bands, fitted per SUPPLY REGIME (empty dict →
@@ -469,7 +470,8 @@ def _reclassify_prepare(conn: sqlite3.Connection, circuit: str, ha_tz=None,
             and (prof["softener_circuit"] or "main") == circuit):
         band = parse_hhmm_to_minutes(prof["softener_regen_start"])
         if band is not None:
-            tz = ha_tz if ha_tz is not None else get_home_timezone()
+            tz = softener_clock_tz(
+                prof, ha_tz if ha_tz is not None else get_home_timezone())
             softener_ids = detect_softener_sessions(conn, circuit, band,
                                                     since_ts=detector_since, tz=tz,
                                                     calib=calib)

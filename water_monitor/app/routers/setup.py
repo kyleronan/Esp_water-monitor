@@ -828,10 +828,12 @@ async def setup_home_details_save(request: Request):
     # Water softener (opt-in). The regen start time is REQUIRED when
     # enabled — the session detector and the leak-test blackout both key on it,
     # so re-prompt rather than silently persist has_water_softener=1 with no time.
-    from ..event_rules import parse_hhmm_to_minutes
+    from ..event_rules import (get_home_timezone, parse_hhmm_to_minutes,
+                               softener_offset_to_store)
     has_softener = form.get("has_water_softener") == "1"
     softener_start = (form.get("softener_regen_start") or "").strip()
     softener_circuit = (form.get("softener_circuit") or "").strip() or None
+    softener_follows_dst = form.get("softener_clock_follows_dst") == "1"
     if has_softener and parse_hhmm_to_minutes(softener_start) is None:
         return _tmpl(request).TemplateResponse("setup.html", {
             "request": request, "step": 5, "page": "setup",
@@ -842,6 +844,9 @@ async def setup_home_details_save(request: Request):
         })
 
     from datetime import datetime as _dt, timezone as _tzinfo
+    softener_offset = (softener_offset_to_store(
+        await run_db(get_home_profile, orch.db), softener_start,
+        softener_follows_dst, get_home_timezone()) if has_softener else None)
     await run_db(
         update_home_profile,
         orch.db,
@@ -858,6 +863,7 @@ async def setup_home_details_save(request: Request):
         has_water_softener=1 if has_softener else 0,
         softener_regen_start=softener_start if has_softener else None,
         softener_circuit=softener_circuit if has_softener else None,
+        softener_clock_utc_offset_min=softener_offset,
         setup_complete=1,
     )
 

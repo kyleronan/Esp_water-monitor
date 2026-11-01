@@ -1722,21 +1722,27 @@ async def water_softener_update(request: Request):
     so an enabled-but-invalid submission is rejected rather than stored blank.
     The live path reads this profile FRESH per event, so the toggle takes effect
     on the next event with no restart."""
-    from ..event_rules import parse_hhmm_to_minutes
+    from ..event_rules import (get_home_timezone, parse_hhmm_to_minutes,
+                               softener_offset_to_store)
     orch = _orch(request)
     form = await request.form()
     enabled = form.get("has_water_softener") == "1"
     start = (form.get("softener_regen_start") or "").strip()
     circuit = (form.get("softener_circuit") or "").strip() or None
+    follows_dst = form.get("softener_clock_follows_dst") == "1"
     if enabled and parse_hhmm_to_minutes(start) is None:
         return ingress_redirect(
             request, "/settings?msg=softener_time_required#water-softener")
+    prev = await run_db(get_home_profile, orch.db)
     await run_db(
         update_home_profile,
         orch.db,
         has_water_softener=1 if enabled else 0,
         softener_regen_start=start if enabled else None,
         softener_circuit=circuit if enabled else None,
+        softener_clock_utc_offset_min=(
+            softener_offset_to_store(prev, start, follows_dst, get_home_timezone())
+            if enabled else None),
     )
     return ingress_redirect(request, "/settings#water-softener")
 

@@ -266,19 +266,21 @@ class LeakTestScheduler:
             return None
         return learn_quiet_hour(self._db, circuit, self._ha_tz, blackout)
 
-    def _softener_blackout_min(self, circuit: str):
+    def _softener_blackout_min(self, circuit: str, at=None):
         """Return ``(lo, hi)`` local minutes-since-midnight of the softener regen
-        blackout for ``circuit``, or None when no softener is configured here.
+        blackout for ``circuit`` on ``at``'s day (default today), or None when no
+        softener is configured here.
         Hard-gated: ``has_water_softener`` AND this is the softener's circuit.
         Window = ``[regen_start − lead, regen_start + window]``; callers test a
         local minute m with ``lo <= m < hi`` (no-wrap — regen is overnight)."""
         try:
-            from .event_rules import parse_hhmm_to_minutes
+            from .event_rules import get_home_timezone, softener_regen_local_minutes
             prof = get_home_profile(self._db)
             if not (prof is not None and prof["has_water_softener"]
                     and (prof["softener_circuit"] or "main") == circuit):
                 return None
-            start = parse_hhmm_to_minutes(prof["softener_regen_start"])
+            start = softener_regen_local_minutes(
+                prof, get_home_timezone() or self._ha_tz, at)
             if start is None:
                 return None
             return (max(0, start - _SOFTENER_REGEN_LEAD_MIN),
@@ -295,7 +297,7 @@ class LeakTestScheduler:
         blackout, move it to just after the window the same day; no-op otherwise.
         This keeps the scheduler from ever PLANNING a test inside the regen."""
         try:
-            window = self._softener_blackout_min(circuit)
+            window = self._softener_blackout_min(circuit, candidate)
         except SoftenerBlackoutUnknown:
             # Nothing to push past without a window. Leave the candidate: the
             # preflight below refuses to run a test it cannot clear, so this

@@ -5,11 +5,15 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev65 — dev7/dev8 landed without a version bump; per-build detail is in
+dev1–dev66 — dev7/dev8 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
+- **Softener timers that ignore daylight saving** — Settings → Water Softener
+  asks whether the softener's clock changes for daylight saving. If it doesn't,
+  the regeneration window moves an hour on the house clock with the season, so
+  regenerations are still named after the clocks change.
 - **A humidifier fill too small for the meter still counts** — at rest the
   booster pump holds the pipes pressurised, and a draw empties them before the
   pump starts, so the pressure falls at a rate set by that fixture's own flow.

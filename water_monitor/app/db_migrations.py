@@ -37,7 +37,7 @@ _BASELINE_VERSION: int = 20260801
 # and STAYS that way — renumbering it would make the live databases it stamped
 # fail the _UPGRADEABLE_VERSIONS check below and be told to delete themselves.
 # THE NEXT MIGRATION IS 20260908.
-_CURRENT_VERSION: int = 20260909
+_CURRENT_VERSION: int = 20260910
 
 # Roles removed when the firmware switched waveform delivery from 5 chunked
 # text sensors to a single HA event (firmware 3.8.0). Old DBs may still carry
@@ -412,6 +412,7 @@ _REQUIRED_COLUMNS: tuple = (
     ('home_profile'       , 'pump_profile'                   ),
     ('home_profile'       , 'rise_corr_backfill_done'        ),
     ('home_profile'       , 'softener_circuit'               ),
+    ('home_profile'       , 'softener_clock_utc_offset_min'  ),
     ('home_profile'       , 'softener_regen_start'           ),
     ('home_profile'       , 'supply_type_set_at'             ),
     ('leak_test_history'  , 'closed_psi'                     ),
@@ -1961,6 +1962,17 @@ def _apply_steady_flow(conn: sqlite3.Connection) -> None:
     log.info("Migration 20260909: steady flow ready")
 
 
+def _apply_softener_clock_offset(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260910 — whether the softener's timer follows
+    daylight saving (see the column comment in schema.sql). NULL keeps today's
+    behaviour. Additive and idempotent."""
+    _add_columns(conn, "home_profile",
+                 (("softener_clock_utc_offset_min", "INTEGER"),),
+                 if_table_exists=True)
+    conn.commit()
+    log.info("Migration 20260910: softener clock column ready")
+
+
 # Ordered forward-migration chain, (introduced_in_version, apply_fn): a DB
 # stamped at V already HAS every step with introduced <= V and needs exactly
 # the steps with introduced > V, in this order. Every apply fn is idempotent,
@@ -1995,6 +2007,7 @@ _MIGRATIONS: tuple = (
     (20260907, _apply_sparkline_tier_cuts_table),
     (20260908, _apply_fall_rate),
     (20260909, _apply_steady_flow),
+    (20260910, _apply_softener_clock_offset),
 )
 
 # Versions a DB may legitimately be stamped with and still be upgradeable.

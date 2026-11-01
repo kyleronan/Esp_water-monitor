@@ -1239,7 +1239,7 @@ class FeatureExtractor:
             from .event_rules import (
                 WASHER_FAMILY_PK_ENVELOPE, detect_dishwasher_cycles,
                 detect_softener_sessions, detect_washer_cycles, get_home_timezone,
-                parse_hhmm_to_minutes, rule_classify_event,
+                parse_hhmm_to_minutes, rule_classify_event, softener_clock_tz,
             )
             from .rule_calibration import load_rule_calibration
             ctype = self._circuit_type_cache.get(circuit)
@@ -1265,7 +1265,8 @@ class FeatureExtractor:
                                - timedelta(hours=3.5)).isoformat()
                     softener_members = detect_softener_sessions(
                         self._db, circuit, band, since_ts=s_since,
-                        tz=(get_home_timezone() or self._ha_tz), calib=calib)
+                        tz=softener_clock_tz(prof, get_home_timezone() or self._ha_tz),
+                        calib=calib)
             pk = features.get("peak_flow_lpm")
             if (ctype != "zone" and "washing_machine" not in _absent
                     and pk is not None

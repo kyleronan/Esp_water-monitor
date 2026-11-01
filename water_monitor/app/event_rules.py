@@ -100,6 +100,62 @@ def home_timezone_or_utc():
     return get_home_timezone() or timezone.utc
 
 
+# ── Softener clock ────────────────────────────────────────────────────────────
+# Many softener timers ignore daylight saving, so their regen start moves an
+# hour on the house clock twice a year. home_profile.softener_clock_utc_offset_min
+# NULL = the softener clock follows local time; a number = it stays on the UTC
+# offset in force when the start time was saved.
+
+def softener_clock_tz(prof, home_tz):
+    """The zone the softener's own clock keeps: ``home_tz``, or a fixed offset."""
+    try:
+        off = prof["softener_clock_utc_offset_min"]
+    except (KeyError, IndexError, TypeError):
+        off = None
+    if off is None:
+        return home_tz
+    return timezone(timedelta(minutes=int(off)))
+
+
+def utc_offset_minutes_now(home_tz) -> Optional[int]:
+    """The home zone's current UTC offset in minutes, or None when unknown."""
+    if home_tz is None:
+        return None
+    off = datetime.now(timezone.utc).astimezone(home_tz).utcoffset()
+    return None if off is None else int(off.total_seconds() // 60)
+
+
+def softener_offset_to_store(prev_prof, start: str, follows_dst: bool,
+                             home_tz) -> Optional[int]:
+    """The softener_clock_utc_offset_min to save from the softener form. An
+    unchanged start time keeps its old offset, so saving the form in the other
+    season does not shift a fixed-clock regen by an hour."""
+    if follows_dst:
+        return None
+    try:
+        prev_off = prev_prof["softener_clock_utc_offset_min"]
+        prev_start = prev_prof["softener_regen_start"]
+    except (KeyError, IndexError, TypeError):
+        prev_off = prev_start = None
+    if prev_off is not None and prev_start == start:
+        return int(prev_off)
+    return utc_offset_minutes_now(home_tz)
+
+
+def softener_regen_local_minutes(prof, home_tz, at=None) -> Optional[int]:
+    """The regen start as minutes past LOCAL midnight on ``at``'s day (default
+    today), allowing for a softener clock that ignores daylight saving."""
+    start = parse_hhmm_to_minutes(prof["softener_regen_start"])
+    clock = softener_clock_tz(prof, home_tz)
+    if start is None or home_tz is None or clock is home_tz:
+        return start
+    at = at or datetime.now(timezone.utc)
+    day = at.astimezone(clock).date()
+    local = datetime(day.year, day.month, day.day, start // 60, start % 60,
+                     tzinfo=clock).astimezone(home_tz)
+    return local.hour * 60 + local.minute
+
+
 # ── Washer cycle detector constants (audit Pass 4; in-sample, eval-gated) ──────
 _WASHER_ANCHOR_MIN_VOL_L: float = 9.0
 _WASHER_ANCHOR_DUR_S: Tuple[float, float] = (80.0, 400.0)

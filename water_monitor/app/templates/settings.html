@@ -1101,6 +1101,15 @@
                 </select>
               </div>
             </div>
+            <label class="sett-radio-card" style="align-items:center;margin-bottom:14px">
+              <input type="checkbox" name="softener_clock_follows_dst" value="1"
+                     {% if profile.softener_regen_start and profile.softener_clock_utc_offset_min is none %}checked{% endif %}>
+              <div>
+                <div class="sett-radio-label">Softener clock changes for daylight saving</div>
+                <div class="sett-radio-desc">Most softener timers don't. If yours doesn't,
+                  leave this off and enter the start time as it is on the house clock today.</div>
+              </div>
+            </label>
           </div>
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>

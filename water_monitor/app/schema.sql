@@ -117,6 +117,10 @@ CREATE TABLE IF NOT EXISTS home_profile (
     has_water_softener             INTEGER NOT NULL DEFAULT 0,
     softener_regen_start           TEXT,
     softener_circuit               TEXT,
+    -- Softener clock (migration 20260910): NULL = the softener's timer follows
+    -- daylight saving; else the UTC offset (minutes) in force when the start
+    -- time was saved, which a timer that ignores daylight saving keeps all year.
+    softener_clock_utc_offset_min  INTEGER,
     -- Auto-hygiene of over-merged / inflated events (dev.38 + dev.39). DEFAULT 1
     -- since dev.39: the background pass re-imports such events split/shrunk, and is
     -- now safe to run by default — the reprocess is ATOMIC (delete is restored if the

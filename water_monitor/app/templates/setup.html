@@ -556,6 +556,17 @@
                  value="{{ profile.softener_regen_start or '' }}">
         </div>
         <div class="form-group">
+          <label>
+            <input type="checkbox" name="softener_clock_follows_dst" value="1"
+                   {% if profile.softener_regen_start and profile.softener_clock_utc_offset_min is none %}checked{% endif %}>
+            Softener clock changes for daylight saving
+          </label>
+          <p class="form-hint">
+            Most softener timers don't. If yours doesn't, leave this off and enter
+            the start time as it is on the house clock today.
+          </p>
+        </div>
+        <div class="form-group">
           <label for="softener_circuit">Softener circuit</label>
           <select id="softener_circuit" name="softener_circuit">
             {% for c in circuits %}
