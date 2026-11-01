@@ -48,11 +48,15 @@
       <span class="sett-nav-icon">🏠</span>
       <span class="sett-nav-label">Home Profile</span>
     </button>
-    {# Home equipment, not a preference — lives beside Home Profile. #}
-    <button class="sett-nav-btn" id="sett-btn-water-softener"
-            onclick="settNav('water-softener')">
-      <span class="sett-nav-icon">🧂</span>
-      <span class="sett-nav-label">Water Softener</span>
+    <button class="sett-nav-btn" id="sett-btn-fixtures"
+            onclick="settNav('fixtures')">
+      <span class="sett-nav-icon">🚿</span>
+      <span class="sett-nav-label">Fixtures &amp; Softener</span>
+    </button>
+    <button class="sett-nav-btn" id="sett-btn-away"
+            onclick="settNav('away')">
+      <span class="sett-nav-icon">✈️</span>
+      <span class="sett-nav-label">Modes &amp; Presence</span>
     </button>
 
     <div class="sett-nav-group">Water circuits</div>
@@ -76,63 +80,49 @@
     {% endfor %}
 
     {% if general_entities %}
-    <button class="sett-nav-btn sett-nav-adv" id="sett-btn-general"
+    <div class="sett-nav-group">Device</div>
+    <button class="sett-nav-btn" id="sett-btn-general"
             onclick="settNav('general')">
       <span class="sett-nav-icon">⚙️</span>
-      <span class="sett-nav-label">ESP General</span>
+      <span class="sett-nav-label">ESP Device</span>
     </button>
     {% endif %}
 
     <div class="sett-nav-group">Preferences</div>
-    <button class="sett-nav-btn" id="sett-btn-away"
-            onclick="settNav('away')">
-      <span class="sett-nav-icon">✈️</span>
-      <span class="sett-nav-label">Away Mode</span>
-    </button>
-
     <button class="sett-nav-btn" id="sett-btn-notifications"
             onclick="settNav('notifications')">
       <span class="sett-nav-icon">🔔</span>
       <span class="sett-nav-label">Notifications</span>
     </button>
-
     <button class="sett-nav-btn" id="sett-btn-units"
             onclick="settNav('units')">
       <span class="sett-nav-icon">📏</span>
       <span class="sett-nav-label">Display Units</span>
     </button>
-
     <button class="sett-nav-btn" id="sett-btn-history-events"
             onclick="settNav('history-events')">
       <span class="sett-nav-icon">📋</span>
       <span class="sett-nav-label">History &amp; Events</span>
     </button>
 
-    <button class="sett-nav-btn sett-nav-adv" id="sett-btn-retention"
+    <div class="sett-nav-group">System</div>
+    <button class="sett-nav-btn" id="sett-btn-retention"
             onclick="settNav('retention')">
       <span class="sett-nav-icon">🗄️</span>
       <span class="sett-nav-label">Data Retention</span>
     </button>
-
-    <button class="sett-nav-btn sett-nav-adv" id="sett-btn-resetup"
+    <button class="sett-nav-btn" id="sett-btn-resetup"
             onclick="settNav('resetup')">
       <span class="sett-nav-icon">🔄</span>
       <span class="sett-nav-label">Re-run Setup</span>
     </button>
-
     {% if dev_tools %}
     <button class="sett-nav-btn" id="sett-btn-dev"
             onclick="settNav('dev')">
       <span class="sett-nav-icon">🛠</span>
-      <span class="sett-nav-label">Dev Tools</span>
+      <span class="sett-nav-label">Diagnostics</span>
     </button>
     {% endif %}
-
-    <div class="sett-mode-divider">
-      <button class="sett-mode-btn" id="sett-mode-btn" onclick="toggleSettMode()">
-        ⚙ Show Advanced
-      </button>
-    </div>
 
   </nav>
 
@@ -249,40 +239,26 @@
               else c.training.state | title -}}
         </span>
       </div>
-      <p class="sett-section-desc">Settings for this water line. For most homes the only
-        control you'll ever touch is <strong>Detection sensitivity</strong> (Low / Medium /
-        High) under the Detection tab — everything else is set automatically during the
-        learning period.</p>
+      <p class="sett-section-desc">Settings for this water line. Most homes only ever
+        touch <strong>Detection sensitivity</strong> and, in autumn, the winter switch.</p>
 
       {# Sub-tab strip — use loop.index as a safe DOM key #}
       {% set circ_idx = loop.index %}
       <div class="sett-subtab-strip" role="tablist">
+        {% for key, label in [('basics', 'Basics'), ('alerts', 'Alerts & Shut-off'),
+                              ('learning', 'Learning'), ('hardware', 'Hardware')] %}
         <button type="button"
-                class="sett-subtab-btn active"
-                id="sttab-btn-{{ circ_idx }}-config"
-                role="tab" aria-selected="true"
-                onclick="settSubNav({{ circ_idx }}, 'config')">
-          Config
+                class="sett-subtab-btn{% if loop.first %} active{% endif %}"
+                id="sttab-btn-{{ circ_idx }}-{{ key }}"
+                role="tab" aria-selected="{{ 'true' if loop.first else 'false' }}"
+                onclick="settSubNav({{ circ_idx }}, '{{ key }}')">
+          {{ label }}
         </button>
-        <button type="button"
-                class="sett-subtab-btn"
-                id="sttab-btn-{{ circ_idx }}-detection"
-                role="tab" aria-selected="false"
-                onclick="settSubNav({{ circ_idx }}, 'detection')">
-          Detection
-        </button>
-        <button type="button"
-                class="sett-subtab-btn sett-adv-card"
-                id="sttab-btn-{{ circ_idx }}-advanced"
-                role="tab" aria-selected="false"
-                onclick="settSubNav({{ circ_idx }}, 'advanced')">
-          Advanced
-        </button>
+        {% endfor %}
       </div>
 
-      {# ── Config tab: name + circuit type ──────────────────────────── #}
-      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-config" role="tabpanel">
-
+      {# ── Basics ──────────────────────────────────────────────────── #}
+      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-basics" role="tabpanel">
       {# Circuit rename #}
       <div class="sett-card">
         <h3 class="sett-card-title">Circuit name</h3>
@@ -307,94 +283,8 @@
         </form>
       </div>
 
-      {# Installer-grade Config cards (circuit/valve type are set at install and
-         rarely touched) stay behind ⚙ Show Advanced; a one-line hint says so. #}
-      <p class="sett-adv-hint muted" style="margin:.25rem 0 .75rem">
-        Installer settings (circuit type, valve type) are hidden — use
-        <strong>⚙ Show Advanced</strong> below the menu to see them.
-      </p>
-
-      {# Circuit type #}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">Circuit type</h3>
-        <p class="sett-card-desc">
-          Controls which fixture types are suggested and which alert categories
-          are available for this circuit. This does not rename the valve or
-          change any entity mappings. After changing type, you may want to
-          recalibrate for best results.
-        </p>
-        {% for t in circuit_types %}
-        {% call radio_option('circuit_type_' ~ c.circuit, t, circuit_type_labels[t], circuit_type_help[t], t == c.circuit_type) -%}
-                 onchange="settingsCircuitTypeUpdate('{{ c.circuit }}', '{{ t }}')"
-        {%- endcall %}
-        {% endfor %}
-        <p class="sett-card-desc" id="circuit-type-saving-{{ c.circuit }}"
-           style="display:none;color:var(--amber-text);margin-top:.5rem">Saving…</p>
-      </div>
-
-      {# Valve type #}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">Valve type</h3>
-        <p class="sett-card-desc">
-          Hardware shape of the ball valve installed for this circuit. This
-          is primarily a setup-time decision — a confirmation prompt appears
-          before any change here takes effect.
-        </p>
-        {% for vt in valve_types %}
-        {% call radio_option('valve_type_' ~ c.circuit, vt, valve_type_labels[vt], valve_type_help[vt], vt == c.valve_type, current=c.valve_type) -%}
-                 onchange="settingsValveTypeUpdate('{{ c.circuit }}', '{{ vt }}', this)"
-        {%- endcall %}
-        {% endfor %}
-        <p class="sett-card-desc" id="valve-type-saving-{{ c.circuit }}"
-           style="display:none;color:var(--amber-text);margin-top:.5rem">Saving…</p>
-        {% if c.valve_type == "3_port" %}
-        <p class="sett-card-desc" style="margin-top:.5rem;color:var(--amber-text)">
-          <strong>Note:</strong> Micro leak test is disabled for this circuit —
-          3-port drain-capable valves are not compatible with the test (the
-          drain port would always read as a constant leak). The existing
-          leak-test schedule is preserved and will resume automatically if
-          you switch back to 2-port later.
-        </p>
-        {% endif %}
-      </div>
-
-      {# Volume cross-check #}
-      {% if c.reconcile and c.reconcile.last_run_at %}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">Volume cross-check</h3>
-        <p class="sett-card-desc">
-          Each night the add-on compares the water it recorded against the
-          meter's own running total — the one number it does not calculate
-          itself. They should agree closely.
-        </p>
-        {% set _d = c.reconcile.last_delta_litres %}
-        {% if _d is not none and (_d > 2 or _d < -2) %}
-        <p class="sett-card-desc" style="padding:.5rem .65rem;border-radius:6px;
-                  background:var(--amber-bg);color:var(--amber-text);
-                  border:1px solid var(--amber-border)">
-          {% if _d > 0 %}
-          <strong>The meter counted about {{ '%.1f'|format(_d) }} L more than
-          the add-on recorded.</strong> Usually means some water use wasn't
-          picked up as an event.
-          {% else %}
-          <strong>The add-on recorded about {{ '%.1f'|format(-_d) }} L more
-          than the meter counted.</strong> Usually means something was counted
-          twice, or water from the other line was attributed here.
-          {% endif %}
-          Nothing has been changed — your totals are untouched.
-        </p>
-        {% else %}
-        <p class="sett-card-desc">Last check: agreed to within
-          {{ '%.1f'|format(c.reconcile.last_delta_litres|abs)
-             if c.reconcile.last_delta_litres is not none else '0.0' }} L.</p>
-        {% endif %}
-        <p>Checked {{ c.reconcile.last_run_at[:16]|replace('T',' ') }}
-          {%- if c.reconcile.flagged %} · {{ c.reconcile.flagged }} day(s) flagged so far{% endif %}.</p>
-      </div>
-      {% endif %}
-
       {# Winterized #}
-      <div class="sett-card sett-adv-card">
+      <div class="sett-card">
         <h3 class="sett-card-title">Winterized for the season</h3>
         <p class="sett-card-desc">
           Turn this on when this circuit is drained for winter. Its meter and
@@ -460,138 +350,89 @@
         {% endif %}
       </div>
 
-      </div>{# /Config panel #}
+      </div>{# /Basics panel #}
 
-      {# ── Advanced tab: recal + learning + sensitivity + ESP device ── #}
-      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-advanced"
+      {# ── Alerts & Shut-off ───────────────────────────────────────── #}
+      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-alerts"
            style="display:none" role="tabpanel">
 
-      {# Recalibration #}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">Recalibration <span class="sett-installer-badge" title="Advanced step — usually done by your installer. Safe to use, but only recalibrate when your home or plumbing has genuinely changed.">⚠ Installer</span></h3>
-        <p class="sett-card-desc">
-          Recalibrate if you've renovated, added appliances, or your household has changed
-          significantly. The monitor re-learns your home's normal water use over a few weeks
-          (a “learning period”). <strong>Leak and anomaly protection stay fully active the
-          whole time — nothing is turned off.</strong>
+      <div class="sett-card">
+        <h3 class="sett-card-title">Detection Sensitivity</h3>
+        <p style="margin:.25rem 0 .6rem">
+          How small a draw is picked up, and how far from normal an event must be
+          before it is called unusual:
+          how far past a fixture's largest normal draw (<strong>Low</strong> 2×,
+          <strong>Medium</strong> 1.5×, <strong>High</strong> 1.25×), how far from any
+          use this home has on file, and how far outside a fixture's usual hours.
+          Lower this if you get too many false alarms.
         </p>
-        {% if c.last_completed %}
-        <p class="sett-card-desc muted" style="margin-top:-.25rem">
-          Last learning period completed: <strong>{{ c.last_completed }}</strong>
-        </p>
-        {% endif %}
-        {% if c.training.state == 'calibrating' %}
-        <div style="margin-bottom:.75rem">
-          <span class="muted">
-            {% if c.training.days_remaining > 0 %}
-              {{ c.training.days_remaining }}d {{ c.training.hours_remaining }}h remaining ·
-            {% else %}
-              {{ c.training.hours_remaining }}h remaining ·
-            {% endif %}
-            {{ c.training.percent_complete }}% complete
-          </span>
-        </div>
-        {% endif %}
-        <details class="recal-details">
-          <summary>Start recalibration…</summary>
-          <form method="post" action="{{ ingress_path }}/settings/recalibrate/{{ c.circuit }}"
-                class="recal-form" style="margin-top:.75rem">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <div class="sett-form-grid">
+        <form method="post" action="{{ ingress_path }}/settings/sensitivity/{{ c.circuit }}/update"
+              id="sens-form-{{ c.circuit }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="mode" id="sens-mode-{{ c.circuit }}" value="simple">
+
+          <div class="sett-sens-grid">
+            {% for level in ['low', 'medium', 'high'] %}
+            {# Highlight is driven purely by the radio :checked state (see
+               .sett-sens-btn:has(input:checked)). A server-rendered `active` class
+               would linger on the saved value when the user picks another. #}
+            <label class="sett-sens-btn">
+              <input type="radio" name="simple_level" value="{{ level }}"
+                     {% if c.sensitivity.simple_level == level %}checked{% endif %}>
+              {{ level | title }}
+            </label>
+            {% endfor %}
+          </div>
+
+          <details class="advanced-details" onToggle="
+              if(this.open) {
+                this.closest('form').querySelector('[name=mode]').value = 'advanced';
+              }">
+            <summary>Detection thresholds (raw values)
+              <span class="muted" style="font-size:.8rem">—
+                {{ c.sensitivity.pressure_drop_event_psi or 1.2 }} {{ pressure_unit }} ·
+                {{ c.sensitivity.min_event_duration_seconds or 3.0 }} s ·
+                {{ c.sensitivity.flow_tolerance_pct or 20 }}% ·
+                {{ c.sensitivity.sustained_alert_minutes or 10 }} min</span></summary>
+            <p style="margin:.5rem 0">
+              These raw values are set automatically by the Low / Medium / High picker
+              above. Only change them if you know exactly what you're tuning — the picker
+              covers almost every home.
+            </p>
+            <div class="sett-form-grid" style="margin-top:.75rem">
               <div class="sett-form-group">
-                <label>Have fixtures changed?</label>
-                <select name="fixtures_changed">
-                  <option value="no">No — plumbing is the same</option>
-                  <option value="yes">Yes — something was added or removed</option>
-                </select>
+                <label title="How big a pressure dip starts watching an event. Lower = catches smaller draws (and more noise).">Pressure drop to detect event ({{ pressure_unit }})</label>
+                <input type="number" name="pressure_drop_event_psi" step="0.1" min="0.5" max="10"
+                       value="{{ c.sensitivity.pressure_drop_event_psi or 1.2 }}">
               </div>
               <div class="sett-form-group">
-                <label>Have occupants changed?</label>
-                <select name="occupants_changed">
-                  <option value="no">No</option>
-                  <option value="yes">Yes — someone moved in or out</option>
-                </select>
+                <label title="How long flow must last to count as an event. Higher = ignores very brief blips.">Min event duration (seconds)</label>
+                <input type="number" name="min_event_duration_seconds" step="0.5" min="1" max="30"
+                       value="{{ c.sensitivity.min_event_duration_seconds or 3.0 }}">
               </div>
               <div class="sett-form-group">
-                <label>Calibration duration</label>
-                <div style="display:flex;gap:.5rem;align-items:center">
-                  <select name="calibration_days" id="cal-days-{{ c.circuit }}" style="flex:1">
-                    <option value="14">14 days</option>
-                    <option value="21">21 days</option>
-                    <option value="28">28 days</option>
-                  </select>
-                  <button type="button" class="btn btn-secondary btn-sm"
-                          onclick="suggestDays('{{ c.circuit }}')">Suggest</button>
-                </div>
+                <label title="How far flow can drift from normal before it counts as off. Higher = more forgiving.">Flow tolerance (%)</label>
+                <input type="number" name="flow_tolerance_pct" step="1" min="5" max="80"
+                       value="{{ c.sensitivity.flow_tolerance_pct or 20 }}">
+              </div>
+              <div class="sett-form-group">
+                <label title="How long an unusual flow must persist before alerting. Higher = waits longer before flagging.">Alert sustained duration (min)</label>
+                <input type="number" name="sustained_alert_minutes" step="1" min="1" max="60"
+                       value="{{ c.sensitivity.sustained_alert_minutes or 10 }}">
               </div>
             </div>
-            <button type="submit" class="btn btn-warning btn-sm">Start Recalibration</button>
-          </form>
-        </details>
-        {% if supply_regime and supply_regime.exists %}
-        <div style="margin-top:.75rem">
-          <p class="sett-card-desc muted" style="margin-bottom:.35rem">
-            Supply pressure regime: <strong>~{{ supply_regime.center_psi }} PSI</strong>
-            since {{ supply_regime.since }}
-            {% if supply_regime.labels_needed %}
-            · to fit all rules for this pressure, label a few recent events of:
-            {{ supply_regime.labels_needed }}
-            {% endif %}
-          </p>
-          <form method="post"
-                action="{{ ingress_path }}/settings/recalibrate-regime/{{ c.circuit }}"
-                style="margin:0">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-secondary btn-sm">
-              Re-fit rules for current pressure
-            </button>
-          </form>
-          <p style="margin-top:.35rem">
-            Quick re-fit of the fixture recognition bands on events from the
-            current supply pressure — no learning period, nothing is deleted,
-            leak protection unaffected. Use after a booster pump or pressure
-            regulator change.
-          </p>
-          {% if c.incomplete_reseed %}
-          {# The F-C2 marker, surfaced at the control that fixes it — a warning
-             in the boot log is not somewhere the operator ever looks. #}
-          <p style="margin-top:.5rem;padding:.5rem .65rem;
-                    border-radius:6px;background:var(--amber-bg);
-                    color:var(--amber-text);border:1px solid var(--amber-border)">
-            <strong>A fixture-grouping rebuild was interrupted</strong>
-            (started {{ c.incomplete_reseed }}). The automatic grouping is
-            incomplete until you run it again — use the button below. Your
-            labels, water totals and leak protection are unaffected.
-          </p>
-          {% endif %}
-          <form method="post"
-                action="{{ ingress_path }}/settings/reseed-clusters/{{ c.circuit }}"
-                style="margin:.5rem 0 0"
-                onsubmit="return confirm('Rebuild fixture grouping from events since the pump was installed? Older groupings are kept as history; leak protection is unaffected.')">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-secondary btn-sm">
-              Rebuild fixture grouping for current pressure
-            </button>
-          </form>
-          <p style="margin-top:.35rem">
-            Rebuilds the automatic fixture grouping from events recorded since
-            the pump was installed, ignoring pressure readings (a
-            constant-pressure pump makes them describe the pump, not the
-            fixture). Works best after a few weeks of new events. Nothing is
-            deleted and leak protection is unaffected.
-          </p>
-        </div>
-        {% endif %}
-        <p class="sett-cal-warning">⚠ Incorrect calibration values may cause false shutoffs or missed leaks.</p>
+          </details>
+
+          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:12px">Save Sensitivity</button>
+        </form>
       </div>
 
-      {# Sensitivity #}
       {# Anomaly response #}
-      <div class="sett-card sett-adv-card">
+      <div class="sett-card">
         <h3 class="sett-card-title">Anomaly Response</h3>
         <p style="margin:.25rem 0 .75rem">
           What happens when an event deviates from your home's frozen baseline.
-          Detection Sensitivity (on the Detection tab) controls <em>how much</em> deviation counts;
+          Detection Sensitivity (above) controls <em>how much</em> deviation counts;
           this controls the <em>response</em>.
         </p>
         <form method="post" action="{{ ingress_path }}/settings/anomaly/{{ c.circuit }}/update">
@@ -646,10 +487,343 @@
         </form>
       </div>
 
-      {# Phase 3 §2 — recorder volume reconciliation (only when a cumulative volume sensor exists) #}
-      {% if c.has_volume_sensor %}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">Volume reconciliation</h3>
+      {# Leak-test schedule — its one home; Valve & Tests links here. #}
+      {% set s = c.schedule or {} %}
+      <div class="sett-card">
+        <h3 class="sett-card-title">Micro leak test schedule</h3>
+        <p class="sett-card-desc">The valve closes briefly while the add-on watches for
+          pressure loss. Run a test now from <strong>Valve &amp; Tests</strong>.</p>
+        {% if c.valve_type == "3_port" %}
+        <p class="sett-card-desc" style="color:var(--amber-text)">Disabled for this
+          circuit (3-port drain-capable valve). The schedule is kept and resumes if you
+          switch back to a 2-port valve under Hardware.</p>
+        {% endif %}
+        <form method="post" action="{{ ingress_path }}/device/leaktest/{{ c.circuit }}/schedule">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="next" value="settings">
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">Enabled</span></div>
+            <label class="toggle"><input type="checkbox" name="enabled"
+              {% if s.enabled %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">Auto-pick quiet hour</span>
+              <span class="sett-toggle-desc">Runs at the hour this home uses the least
+                water. Off = use the time below.</span></div>
+            <label class="toggle"><input type="checkbox" name="auto_learn_hour"
+              onchange="this.form.querySelectorAll('.lt-time').forEach(i => i.disabled = this.checked)"
+              {% if s.auto_learn_hour != False %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="sett-form-grid" style="margin:.6rem 0">
+            <div class="sett-form-group">
+              <label>Frequency</label>
+              <select name="frequency"
+                      onchange="this.form.querySelector('.lt-dow').style.display = this.value === 'daily' ? 'none' : ''">
+                {% for v, lbl in [('daily','Daily'),('weekly','Weekly'),('fortnightly','Fortnightly'),('monthly','Monthly')] %}
+                <option value="{{ v }}" {% if s.frequency == v %}selected{% endif %}>{{ lbl }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="sett-form-group lt-dow"
+                 {% if s.frequency == 'daily' or not s.frequency %}style="display:none"{% endif %}>
+              <label>Day of week</label>
+              <select name="day_of_week">
+                {% for i, d in [(0,'Monday'),(1,'Tuesday'),(2,'Wednesday'),(3,'Thursday'),(4,'Friday'),(5,'Saturday'),(6,'Sunday')] %}
+                <option value="{{ i }}" {% if s.day_of_week == i %}selected{% endif %}>{{ d }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="sett-form-group">
+              <label>Time (hour : minute){% if s.auto_learn_hour != False %} <span class="form-hint">auto-learned</span>{% endif %}</label>
+              <div style="display:flex;gap:.35rem;align-items:center">
+                <input class="lt-time" type="number" name="run_hour" min="0" max="23" style="width:70px"
+                       value="{{ s.run_hour or 2 }}" {% if s.auto_learn_hour != False %}disabled{% endif %}>
+                <span>:</span>
+                <input class="lt-time" type="number" name="run_minute" min="0" max="59" style="width:70px"
+                       value="{{ s.run_minute or 0 }}" {% if s.auto_learn_hour != False %}disabled{% endif %}>
+              </div>
+            </div>
+          </div>
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">Notify on pass</span></div>
+            <label class="toggle"><input type="checkbox" name="notify_on_pass"
+              {% if s.notify_on_pass != False %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">Notify on fail</span></div>
+            <label class="toggle"><input type="checkbox" name="notify_on_fail"
+              {% if s.notify_on_fail != False %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:.6rem">Save Schedule</button>
+        </form>
+      </div>
+
+      {# Alerts, grouped by how urgent they are (fixtures.ALERT_SEVERITY). #}
+      <div class="sett-card">
+        <h3 class="sett-card-title">Alerts</h3>
+        <p class="sett-card-desc">Which alerts this circuit sends. Changes save straight away.</p>
+        {% for sev_key, sev_label, sev_style in [
+             ('critical', 'Critical — possible water damage', 'color:var(--red-text)'),
+             ('warning',  'Water warnings — worth a look today', 'color:var(--amber-text)'),
+             ('system',   'System & supply', '')] %}
+        {% set group = c.alerts | selectattr('severity', 'equalto', sev_key)
+                       | rejectattr('hidden') | list %}
+        {% if group %}
+        <p class="sett-card-desc" style="margin:.8rem 0 .1rem;font-weight:600;{{ sev_style }}">{{ sev_label }}</p>
+        {% for alert in group %}
+        <div class="sett-toggle-row">
+          <div>
+            <div class="sett-toggle-label">{{ alert.label }}</div>
+            <div class="sett-toggle-desc">{{ alert.description }}</div>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" {% if alert.enabled %}checked{% endif %}
+                   onchange="settingsAlertToggle('{{ c.circuit }}', '{{ alert.id }}', this.checked, this)">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        {% endfor %}
+        {% endif %}
+        {% endfor %}
+      </div>
+
+      </div>{# /Alerts panel #}
+
+      {# ── Learning ────────────────────────────────────────────────── #}
+      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-learning"
+           style="display:none" role="tabpanel">
+      {% if c.training.state == 'calibrating' %}
+      <p class="sett-card-desc muted">Learning period:
+        {% if c.training.days_remaining > 0 %}{{ c.training.days_remaining }}d {% endif %}{{ c.training.hours_remaining }}h
+        remaining · {{ c.training.percent_complete }}% complete</p>
+      {% endif %}
+      {% if supply_regime and supply_regime.exists %}
+      <div class="sett-card">
+        <h3 class="sett-card-title">Supply pressure changed?</h3>
+          <p class="sett-card-desc muted" style="margin-bottom:.35rem">
+            Supply pressure regime: <strong>~{{ supply_regime.center_psi }} PSI</strong>
+            since {{ supply_regime.since }}
+            {% if supply_regime.labels_needed %}
+            · to fit all rules for this pressure, label a few recent events of:
+            {{ supply_regime.labels_needed }}
+            {% endif %}
+          </p>
+          <form method="post"
+                action="{{ ingress_path }}/settings/recalibrate-regime/{{ c.circuit }}"
+                style="margin:0">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary btn-sm">
+              Re-fit rules for current pressure
+            </button>
+          </form>
+          <p style="margin-top:.35rem">
+            Quick re-fit of the fixture recognition bands on events from the
+            current supply pressure — no learning period, nothing is deleted,
+            leak protection unaffected. Use after a booster pump or pressure
+            regulator change.
+          </p>
+          {% if c.incomplete_reseed %}
+          {# The F-C2 marker, surfaced at the control that fixes it — a warning
+             in the boot log is not somewhere the operator ever looks. #}
+          <p style="margin-top:.5rem;padding:.5rem .65rem;
+                    border-radius:6px;background:var(--amber-bg);
+                    color:var(--amber-text);border:1px solid var(--amber-border)">
+            <strong>A fixture-grouping rebuild was interrupted</strong>
+            (started {{ c.incomplete_reseed }}). The automatic grouping is
+            incomplete until you run it again — use the button below. Your
+            labels, water totals and leak protection are unaffected.
+          </p>
+          {% endif %}
+          <form method="post"
+                action="{{ ingress_path }}/settings/reseed-clusters/{{ c.circuit }}"
+                style="margin:.5rem 0 0"
+                onsubmit="return confirm('Rebuild fixture grouping from events since the pump was installed? Older groupings are kept as history; leak protection is unaffected.')">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary btn-sm">
+              Rebuild fixture grouping for current pressure
+            </button>
+          </form>
+          <p style="margin-top:.35rem">
+            Rebuilds the automatic fixture grouping from events recorded since
+            the pump was installed, ignoring pressure readings (a
+            constant-pressure pump makes them describe the pump, not the
+            fixture). Works best after a few weeks of new events. Nothing is
+            deleted and leak protection is unaffected.
+          </p>
+      </div>
+      {% endif %}
+
+      {# Re-learn from labels — runs weekly on its own; these are the manual triggers. #}
+      <div class="sett-card">
+        <h3 class="sett-card-title">Re-learn from your labels</h3>
+        <p class="sett-card-desc">Both normally run on their own. Use these straight
+          after a big labelling session; leak protection is unaffected.</p>
+        <div style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
+          <div>
+            <strong>Re-train rule calibration</strong>
+            <div class="muted" style="font-size:.85em">
+              {% if c.calibration %}Locked {{ c.calibration.locked_at or '—' }}
+                ({{ c.calibration.fit_count }} band{{ '' if c.calibration.fit_count == 1 else 's' }} fit)
+              {% else %}Not yet locked{% endif %} · re-fits the rule bands from your
+              current labels, no new learning period.
+            </div>
+          </div>
+          <form method="post" action="{{ ingress_path }}/settings/retrain/{{ c.circuit }}" style="margin:0">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary btn-sm">Re-train now</button>
+          </form>
+        </div>
+        <div style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
+          <div>
+            <strong>Re-fit the learned model</strong>
+            <div class="muted" style="font-size:.85em">Takes over only if it measures at
+              least as well as the current one. Needs about a hundred of your labels.</div>
+          </div>
+          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+            <form method="post" action="{{ ingress_path }}/settings/retrain-model/{{ c.circuit }}" style="margin:0">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-secondary btn-sm">Re-fit now</button>
+            </form>
+            <form method="post" action="{{ ingress_path }}/settings/rollback-model/{{ c.circuit }}" style="margin:0"
+                  onsubmit="return confirm('Put the previous learned model back into service for {{ c.display_name }}?');">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-ghost btn-sm">Restore previous model</button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      {# Recalibration — a fresh learning period; folded because it is rare. #}
+      <details class="sett-card sett-fold">
+        <summary>Start over: recalibrate
+          <span class="sett-installer-badge" title="Only recalibrate when your home or plumbing has genuinely changed.">⚠ Installer</span>
+          <span class="muted">— {% if c.last_completed %}last learning period completed {{ c.last_completed }}{% else %}no learning period completed yet{% endif %}</span></summary>
+        <p class="sett-card-desc">For renovations, new appliances or a big household
+          change. The monitor re-learns your home's normal use over a few weeks.
+          <strong>Leak and anomaly protection stay fully active the whole time.</strong></p>
+          <form method="post" action="{{ ingress_path }}/settings/recalibrate/{{ c.circuit }}"
+                class="recal-form" style="margin-top:.75rem">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <div class="sett-form-grid">
+              <div class="sett-form-group">
+                <label>Have fixtures changed?</label>
+                <select name="fixtures_changed">
+                  <option value="no">No — plumbing is the same</option>
+                  <option value="yes">Yes — something was added or removed</option>
+                </select>
+              </div>
+              <div class="sett-form-group">
+                <label>Have occupants changed?</label>
+                <select name="occupants_changed">
+                  <option value="no">No</option>
+                  <option value="yes">Yes — someone moved in or out</option>
+                </select>
+              </div>
+              <div class="sett-form-group">
+                <label>Calibration duration</label>
+                <div style="display:flex;gap:.5rem;align-items:center">
+                  <select name="calibration_days" id="cal-days-{{ c.circuit }}" style="flex:1">
+                    <option value="14">14 days</option>
+                    <option value="21">21 days</option>
+                    <option value="28">28 days</option>
+                  </select>
+                  <button type="button" class="btn btn-secondary btn-sm"
+                          onclick="suggestDays('{{ c.circuit }}')">Suggest</button>
+                </div>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-warning btn-sm">Start Recalibration</button>
+          </form>
+        <p class="sett-cal-warning">⚠ Incorrect calibration values may cause false shutoffs or missed leaks.</p>
+      </details>
+
+      </div>{# /Learning panel #}
+
+      {# ── Hardware ────────────────────────────────────────────────── #}
+      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-hardware"
+           style="display:none" role="tabpanel">
+      <p class="muted" style="margin:.25rem 0 .75rem">Set when the system was installed —
+        you rarely need to change these.</p>
+
+      <details class="sett-card sett-fold">
+        <summary>Circuit type <span class="muted">— {{ circuit_type_labels[c.circuit_type] }}</span></summary>
+        <p class="sett-card-desc">
+          Controls which fixture types are suggested and which alert categories
+          are available for this circuit. After changing type, you may want to
+          recalibrate for best results.
+        </p>
+        {% for t in circuit_types %}
+        {% call radio_option('circuit_type_' ~ c.circuit, t, circuit_type_labels[t], circuit_type_help[t], t == c.circuit_type) -%}
+                 onchange="settingsCircuitTypeUpdate('{{ c.circuit }}', '{{ t }}')"
+        {%- endcall %}
+        {% endfor %}
+        <p class="sett-card-desc" id="circuit-type-saving-{{ c.circuit }}"
+           style="display:none;color:var(--amber-text);margin-top:.5rem">Saving…</p>
+      </details>
+
+      <details class="sett-card sett-fold">
+        <summary>Valve type <span class="muted">— {{ valve_type_labels[c.valve_type] }}</span></summary>
+        <p class="sett-card-desc">
+          Hardware shape of the ball valve installed for this circuit. A
+          confirmation prompt appears before any change takes effect.
+        </p>
+        {% for vt in valve_types %}
+        {% call radio_option('valve_type_' ~ c.circuit, vt, valve_type_labels[vt], valve_type_help[vt], vt == c.valve_type, current=c.valve_type) -%}
+                 onchange="settingsValveTypeUpdate('{{ c.circuit }}', '{{ vt }}', this)"
+        {%- endcall %}
+        {% endfor %}
+        <p class="sett-card-desc" id="valve-type-saving-{{ c.circuit }}"
+           style="display:none;color:var(--amber-text);margin-top:.5rem">Saving…</p>
+        {% if c.valve_type == "3_port" %}
+        <p class="sett-card-desc" style="margin-top:.5rem;color:var(--amber-text)">
+          <strong>Note:</strong> the micro leak test is disabled for this circuit —
+          a 3-port drain-capable valve would always read as a constant leak. The
+          schedule is kept and resumes if you switch back to 2-port.
+        </p>
+        {% endif %}
+      </details>
+
+      {% if c.has_volume_sensor or (c.reconcile and c.reconcile.last_run_at) %}
+      {% set _d = c.reconcile.last_delta_litres if c.reconcile else none %}
+      <details class="sett-card sett-fold">
+        <summary>Volume checks <span class="muted">—
+          {%- if c.reconcile and c.reconcile.last_run_at %}
+            {%- if _d is not none and (_d > 2 or _d < -2) %} last nightly check was off by {{ '%.1f'|format(_d|abs) }} L
+            {%- else %} last nightly check agreed within {{ '%.1f'|format(_d|abs) if _d is not none else '0.0' }} L{% endif %}
+          {%- else %} auto-correct {{ 'on' if c.recorder_reconcile_auto else 'off' }}{% endif %}</span></summary>
+        <p class="sett-card-desc" style="font-weight:600">Nightly cross-check</p>
+        {% if c.reconcile and c.reconcile.last_run_at %}
+        <p class="sett-card-desc">
+          Each night the add-on compares the water it recorded against the
+          meter's own running total — the one number it does not calculate
+          itself. They should agree closely.
+        </p>
+        {% set _d = c.reconcile.last_delta_litres %}
+        {% if _d is not none and (_d > 2 or _d < -2) %}
+        <p class="sett-card-desc" style="padding:.5rem .65rem;border-radius:6px;
+                  background:var(--amber-bg);color:var(--amber-text);
+                  border:1px solid var(--amber-border)">
+          {% if _d > 0 %}
+          <strong>The meter counted about {{ '%.1f'|format(_d) }} L more than
+          the add-on recorded.</strong> Usually means some water use wasn't
+          picked up as an event.
+          {% else %}
+          <strong>The add-on recorded about {{ '%.1f'|format(-_d) }} L more
+          than the meter counted.</strong> Usually means something was counted
+          twice, or water from the other line was attributed here.
+          {% endif %}
+          Nothing has been changed — your totals are untouched.
+        </p>
+        {% else %}
+        <p class="sett-card-desc">Last check: agreed to within
+          {{ '%.1f'|format(c.reconcile.last_delta_litres|abs)
+             if c.reconcile.last_delta_litres is not none else '0.0' }} L.</p>
+        {% endif %}
+        <p>Checked {{ c.reconcile.last_run_at[:16]|replace('T',' ') }}
+          {%- if c.reconcile.flagged %} · {{ c.reconcile.flagged }} day(s) flagged so far{% endif %}.</p>
+        {% else %}<p class="sett-card-desc muted">No nightly check has run yet.</p>{% endif %}
+        {% if c.has_volume_sensor %}
+        <p class="sett-card-desc" style="font-weight:600;margin-top:.75rem">Auto-correct from the meter</p>
         <p style="margin:.25rem 0 .75rem">
           Live event volumes are integrated from the flow stream, which can under-count when
           samples drop. The firmware's cumulative volume sensor is the source of truth.
@@ -671,193 +845,54 @@
           </label>
           <button type="submit" class="btn btn-primary btn-sm" style="margin-top:8px">Save</button>
         </form>
-      </div>
+        {% endif %}
+      </details>
       {% endif %}
 
-      {# ESP device entities for this circuit #}
       {% if c.device_entities %}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">ESP Device Settings</h3>
+      <details class="sett-card sett-fold">
+        <summary>Device thresholds <span class="muted">—
+          {%- for e in c.device_entities[:3] %} {{ e.short_label or e.friendly_name }} {{ e.state }}{{ ' ' ~ e.unit if e.unit }}{{ ' ·' if not loop.last }}{% endfor %}
+          {%- if c.device_entities|length > 3 %} …{% endif %}</span></summary>
         <p class="sett-card-desc">Stored on the ESP device and applied immediately.</p>
         {{ device_entity_grid(c.device_entities) }}
-      </div>
+      </details>
       {% else %}
-      <div class="sett-card sett-adv-card">
-        <h3 class="sett-card-title">ESP Device Settings</h3>
-        <p class="sett-card-desc">Calibration controls are not available — no calibration entities were found during setup.</p>
-      </div>
+      <p class="muted" style="font-size:.85rem">Device thresholds are not available — no
+        calibration entities were found during setup.</p>
       {% endif %}
 
-      </div>{# /Advanced panel #}
-
-      {# ── Detection tab: sensitivity + alerts + plumbing events ───────── #}
-      <div class="sett-subtab-panel" id="sttab-{{ circ_idx }}-detection"
-           style="display:none" role="tabpanel">
-
-      <div class="sett-card">
-        <h3 class="sett-card-title">Detection Sensitivity</h3>
-        <p style="margin:.25rem 0 .6rem">
-          Also sets how far from normal an event must be before it is called unusual:
-          how far past a fixture's largest normal draw (<strong>Low</strong> 2×,
-          <strong>Medium</strong> 1.5×, <strong>High</strong> 1.25×), how far from any
-          use this home has on file, and how far outside a fixture's usual hours.
-          Lower this if you get too many false alarms.
-        </p>
-        <form method="post" action="{{ ingress_path }}/settings/sensitivity/{{ c.circuit }}/update"
-              id="sens-form-{{ c.circuit }}">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <input type="hidden" name="mode" id="sens-mode-{{ c.circuit }}" value="simple">
-
-          <div class="sett-sens-grid">
-            {% for level in ['low', 'medium', 'high'] %}
-            {# Highlight is driven purely by the radio :checked state (see
-               .sett-sens-btn:has(input:checked)). A server-rendered `active` class
-               would linger on the saved value when the user picks another. #}
-            <label class="sett-sens-btn">
-              <input type="radio" name="simple_level" value="{{ level }}"
-                     {% if c.sensitivity.simple_level == level %}checked{% endif %}>
-              {{ level | title }}
-            </label>
-            {% endfor %}
-          </div>
-
-          <details class="advanced-details" onToggle="
-              if(this.open) {
-                this.closest('form').querySelector('[name=mode]').value = 'advanced';
-              }">
-            <summary>Advanced settings</summary>
-            <p style="margin:.5rem 0">
-              These raw values are set automatically by the Low / Medium / High picker
-              above. Only change them if you know exactly what you're tuning — the picker
-              covers almost every home.
-            </p>
-            <div class="sett-form-grid" style="margin-top:.75rem">
-              <div class="sett-form-group">
-                <label title="How big a pressure dip starts watching an event. Lower = catches smaller draws (and more noise).">Pressure drop to detect event ({{ pressure_unit }})</label>
-                <input type="number" name="pressure_drop_event_psi" step="0.1" min="0.5" max="10"
-                       value="{{ c.sensitivity.pressure_drop_event_psi or 1.2 }}">
-              </div>
-              <div class="sett-form-group">
-                <label title="How long flow must last to count as an event. Higher = ignores very brief blips.">Min event duration (seconds)</label>
-                <input type="number" name="min_event_duration_seconds" step="0.5" min="1" max="30"
-                       value="{{ c.sensitivity.min_event_duration_seconds or 3.0 }}">
-              </div>
-              <div class="sett-form-group">
-                <label title="How far flow can drift from normal before it counts as off. Higher = more forgiving.">Flow tolerance (%)</label>
-                <input type="number" name="flow_tolerance_pct" step="1" min="5" max="80"
-                       value="{{ c.sensitivity.flow_tolerance_pct or 20 }}">
-              </div>
-              <div class="sett-form-group">
-                <label title="How long an unusual flow must persist before alerting. Higher = waits longer before flagging.">Alert sustained duration (min)</label>
-                <input type="number" name="sustained_alert_minutes" step="1" min="1" max="60"
-                       value="{{ c.sensitivity.sustained_alert_minutes or 10 }}">
-              </div>
-            </div>
-          </details>
-
-          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:12px">Save Sensitivity</button>
-        </form>
-      </div>
-
-      {# Alerts #}
-      <div class="sett-card">
-        <h3 class="sett-card-title">Alerts</h3>
-        <p class="sett-card-desc">Toggle which anomaly alerts this add-on generates.</p>
-        {% for alert in c.alerts %}
-        {% if alert.alert_type not in zone_only_alert_types or c.circuit_type == "zone" %}
-        <div class="sett-toggle-row">
-          <div>
-            <div class="sett-toggle-label">{{ alert.label }}</div>
-            <div class="sett-toggle-desc">{{ alert.description }}</div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" {% if alert.enabled %}checked{% endif %}
-                   onchange="settingsAlertToggle('{{ c.circuit }}', '{{ alert.id }}', this.checked, this)">
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-        {% endif %}
-        {% endfor %}
-      </div>
-
-      {# Plumbing exclusion window #}
-      <div class="sett-card" id="maintenance">
-        <h3 class="sett-card-title">Plumbing Events</h3>
-        <p class="sett-card-desc">
-          Exclude events from fixture training while flushing air or sediment
-          after winterization, repairs, or valve work. Volume tracking
-          continues as normal.
-        </p>
-        {% if c.active_exclusion %}
-        <div style="display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;margin-bottom:.75rem">
-          <span class="pill pill-warning">
-            ⏱ Exclusion active — {{ c.active_exclusion.minutes_remaining }} min remaining
-          </span>
-          <form method="post"
-                action="{{ ingress_path }}/settings/circuit/{{ c.circuit }}/exclusion_window/cancel"
-                style="margin:0">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-secondary btn-sm">Cancel</button>
-          </form>
-          <form method="post"
-                action="{{ ingress_path }}/settings/circuit/{{ c.circuit }}/exclusion_window/extend"
-                style="margin:0">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-primary btn-sm">Extend +15 min</button>
-          </form>
-        </div>
-        {% else %}
-        <form method="post"
-              action="{{ ingress_path }}/settings/circuit/{{ c.circuit }}/exclusion_window"
-              class="sett-form-grid" style="align-items:flex-end;gap:.75rem">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <div class="sett-form-group" style="flex:0 0 auto">
-            <label>Duration (minutes)</label>
-            <input type="number" name="minutes" min="5" max="60" value="15"
-                   style="width:80px">
-          </div>
-          <div class="sett-form-group" style="flex:1">
-            <label>Reason <span class="muted">(optional)</span></label>
-            <input type="text" name="reason" placeholder="e.g. winterization, plumbing repair"
-                   maxlength="80">
-          </div>
-          <div class="sett-form-group" style="flex:0 0 auto">
-            <button type="submit" class="btn btn-primary btn-sm">
-              Mark plumbing event
-            </button>
-          </div>
-        </form>
-        {% endif %}
-      </div>
-
-      </div>{# /Detection panel #}
+      </div>{# /Hardware panel #}
 
     </div>
     {% endfor %}
 
-    {# ── General (non-circuit) device entities ───────────────────── #}
+    {# ── ESP device (non-circuit entities) ──────────────────────── #}
     {% if general_entities %}
-    <div class="sett-section sett-adv-section" id="sett-general" style="display:none">
-      <div class="sett-adv-banner">
-        <span>⚙</span>
-        <div class="sett-adv-banner-inner">
-          <strong>Installer settings</strong>
-          Changes here affect device behaviour and are applied immediately.
-        </div>
-      </div>
-      <h2 class="sett-section-title">ESP Device — General Settings</h2>
-      <p class="sett-section-desc">Non-circuit settings stored on the ESP device and applied immediately.</p>
-      <div class="sett-card">
+    <div class="sett-section" id="sett-general" style="display:none">
+      <h2 class="sett-section-title">ESP Device</h2>
+      <p class="sett-section-desc">Settings stored on the ESP device itself that are not
+        tied to one circuit. Changes apply immediately.</p>
+      <details class="sett-card sett-fold">
+        <summary>Device settings
+          <span class="sett-installer-badge" title="Changes affect device behaviour immediately.">⚠ Installer</span>
+          <span class="muted">—
+          {%- for e in general_entities[:3] %} {{ e.short_label or e.friendly_name }} {{ e.state }}{{ ' ' ~ e.unit if e.unit }}{{ ' ·' if not loop.last }}{% endfor %}
+          {%- if general_entities|length > 3 %} …{% endif %}</span></summary>
         {{ device_entity_grid(general_entities) }}
-      </div>
+      </details>
     </div>
     {% endif %}
 
-    {# ── Away / Vacation Mode ─────────────────────────────────────── #}
+    {# ── Modes & Presence ─────────────────────────────────────────── #}
     <div class="sett-section" id="sett-away" style="display:none">
-      <h2 class="sett-section-title">Away / Vacation Mode</h2>
+      <h2 class="sett-section-title">Modes &amp; Presence</h2>
       <p class="sett-section-desc">
-        Pauses learning your normal usage while you're away (so a quiet house isn't mistaken for a change). Leak tests, valve control, and fault detection continue normally.
+        Switch between <strong>Home</strong>, <strong>Away</strong> and
+        <strong>Plumbing work</strong> from the top of the
+        <a href="{{ ingress_path }}/">Dashboard</a>. Away pauses learning your normal
+        use while the house is empty; leak tests, valve control and fault detection
+        carry on.
       </p>
 
       <div class="sett-card">
@@ -872,7 +907,7 @@
               <div class="sett-away-since">Since {{ profile.away_since[:10] }}</div>
               {% endif %}
               {% if profile.ha_presence_entities %}
-              <div class="sett-away-since">(auto-managed by HA presence)</div>
+              <div class="sett-away-since">(switched automatically by presence)</div>
               {% endif %}
             </div>
           </div>
@@ -890,41 +925,55 @@
       </div>
 
       <div class="sett-card" style="margin-top:.75rem">
-        <h3 class="sett-card-title">Link to Home Assistant presence</h3>
+        <h3 class="sett-card-title">Switch to Away automatically</h3>
         <p class="sett-card-desc">
-          Automatically enable away mode when all presence entities report everyone is away.
-          Supports <code>person.*</code>, <code>device_tracker.*</code>,
-          <code>input_boolean.*</code>, and <code>alarm_control_panel.*</code>.
+          Away turns on when everyone ticked below is away, and back to Home when
+          anyone returns. Leave everything unticked to switch by hand only.
         </p>
         <form method="post" action="{{ ingress_path }}/settings/presence/update">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <div class="sett-form-group" style="margin-bottom:12px">
+          {% set _picked = [] %}
+          {% for e in pickers.presence %}
+          {% if e.entity_id in presence_saved %}{% set _ = _picked.append(e.entity_id) %}{% endif %}
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">{{ e.name }}</span>
+              <span class="sett-toggle-desc">{{ e.entity_id }}</span></div>
+            <label class="toggle"><input type="checkbox" name="presence_entity" value="{{ e.entity_id }}"
+              {% if e.entity_id in presence_saved %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          {% endfor %}
+          {% set _others = presence_saved | reject('in', _picked) | list %}
+          <div class="sett-form-group" style="margin:12px 0">
             <label for="ha_presence_entities">
-              Presence entities
-              <span class="form-hint">comma-separated, leave blank for manual only</span>
+              {% if pickers.presence %}Other entities{% else %}Presence entities{% endif %}
+              <span class="form-hint">comma-separated — device trackers, input booleans…</span>
             </label>
             <input type="text" id="ha_presence_entities" name="ha_presence_entities"
-                   value="{{ profile.ha_presence_entities or '' }}"
-                   placeholder="person.alice, person.bob">
+                   value="{{ _others | join(', ') }}"
+                   placeholder="device_tracker.my_phone">
           </div>
-          <div class="sett-form-grid" style="margin-bottom:12px">
-            <div class="sett-form-group">
-              <label for="ha_away_state">"Away" state value <span class="form-hint">default: not_home</span></label>
-              <input type="text" id="ha_away_state" name="ha_away_state"
-                     value="{{ profile.ha_away_state or 'not_home' }}" placeholder="not_home">
+          <details {% if presence_custom %}open{% endif %}>
+            <summary>Use different away/home values</summary>
+            <p class="muted" style="font-size:.78rem;margin:.25rem 0 .5rem">
+              Leave blank to use the usual values for the kind of entity:
+              person / device tracker <code>not_home</code>/<code>home</code>,
+              input boolean <code>on</code>/<code>off</code>, alarm
+              <code>armed_away</code>/<code>disarmed</code>.
+            </p>
+            <div class="sett-form-grid" style="margin-bottom:12px">
+              <div class="sett-form-group">
+                <label for="ha_away_state">"Away" state value</label>
+                <input type="text" id="ha_away_state" name="ha_away_state" placeholder="automatic"
+                       value="{{ profile.ha_away_state if presence_custom else '' }}">
+              </div>
+              <div class="sett-form-group">
+                <label for="ha_home_state">"Home" state value</label>
+                <input type="text" id="ha_home_state" name="ha_home_state" placeholder="automatic"
+                       value="{{ profile.ha_home_state if presence_custom else '' }}">
+              </div>
             </div>
-            <div class="sett-form-group">
-              <label for="ha_home_state">"Home" state value <span class="form-hint">default: home</span></label>
-              <input type="text" id="ha_home_state" name="ha_home_state"
-                     value="{{ profile.ha_home_state or 'home' }}" placeholder="home">
-            </div>
-          </div>
-          <p class="muted" style="font-size:.78rem;margin-bottom:.75rem">
-            Common values: <code>person / device_tracker</code>: away=<code>not_home</code>, home=<code>home</code> ·
-            <code>input_boolean</code>: away=<code>on</code>, home=<code>off</code> ·
-            <code>alarm_control_panel</code>: away=<code>armed_away</code>, home=<code>disarmed</code>
-          </p>
-          <button type="submit" class="btn btn-primary btn-sm">Save presence settings</button>
+          </details>
+          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:.5rem">Save presence settings</button>
         </form>
       </div>
     </div>
@@ -933,19 +982,35 @@
     <div class="sett-section" id="sett-notifications" style="display:none">
       <h2 class="sett-section-title">Mobile Push Notifications</h2>
       <p class="sett-section-desc">
-        Send alerts to your phone via the Home Assistant mobile app.
-        Enter the notify service name(s) — found in HA under
-        <strong>Developer Tools → Services</strong>
-        (e.g. <code>mobile_app_my_iphone</code>). Separate multiple with commas.
+        Send alerts to phones with the Home Assistant app.
       </p>
       <div class="sett-card">
         <form method="post" action="{{ ingress_path }}/settings/mobile-notify/update">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <div class="sett-form-group" style="margin-bottom:12px">
-            <label for="mobile_notify_targets">Notify service name(s)</label>
+          {% set _known = [] %}
+          {% for n in pickers.notify %}
+          {% set _ = _known.append(n) %}
+          <div class="sett-toggle-row">
+            <div><span class="sett-toggle-label">{{ '📱 ' if n.startswith('mobile_app_') }}{{ n[11:]|replace('_', ' ')|title if n.startswith('mobile_app_') else n }}</span>
+              <span class="sett-toggle-desc">notify.{{ n }}</span></div>
+            <label class="toggle"><input type="checkbox" name="notify_target" value="{{ n }}"
+              {% if n in notify_saved %}checked{% endif %}><span class="toggle-slider"></span></label>
+          </div>
+          {% endfor %}
+          {% set _others = notify_saved | reject('in', _known) | list %}
+          <div class="sett-form-group" style="margin:12px 0">
+            <label for="mobile_notify_targets">
+              {% if pickers.notify %}Other notify services{% else %}Notify service name(s){% endif %}
+              <span class="form-hint">comma-separated, without “notify.”</span>
+            </label>
             <input type="text" id="mobile_notify_targets" name="mobile_notify_targets"
-                   value="{{ profile.mobile_notify_targets or '' }}"
-                   placeholder="mobile_app_my_iphone, mobile_app_my_android">
+                   value="{{ _others | join(', ') }}"
+                   placeholder="mobile_app_my_iphone">
+            {% if not pickers.notify %}
+            <p class="muted" style="font-size:.78rem;margin-top:.35rem">Couldn't list your
+              phones from Home Assistant just now. Names are under Developer Tools →
+              Actions, as <code>notify.mobile_app_…</code>.</p>
+            {% endif %}
           </div>
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>
@@ -1053,15 +1118,18 @@
     </div>
 
     {# ── Water Softener ────────────────────────────────────────────── #}
-    <div class="sett-section" id="sett-water-softener" style="display:none">
-      <h2 class="sett-section-title">Water Softener</h2>
+    <div class="sett-section" id="sett-fixtures" style="display:none">
+      <h2 class="sett-section-title">Fixtures &amp; Softener</h2>
       <p class="sett-section-desc">
-        If you have a water softener, tell us when it regenerates. The monitor
-        labels those overnight cycles as “Water Softener” and skips scheduled
-        leak tests during the regeneration window (so a regen never trips a
-        false leak alert).
+        What water-using equipment this home has. The monitor only names fixtures
+        ticked here; anything else reads as <em>Other</em>. Your own labels are
+        never changed.
       </p>
       <div class="sett-card">
+        <h3 class="sett-card-title">Water softener</h3>
+        <p class="sett-card-desc">The monitor labels its overnight regeneration as
+          “Water Softener” and skips scheduled leak tests during that window, so a
+          regen never trips a false leak alert.</p>
         <form method="post" action="{{ ingress_path }}/settings/water-softener/update">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}">
           <div class="sett-toggle-row" style="margin-bottom:14px">
@@ -1114,17 +1182,55 @@
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>
       </div>
+
+      {#- Fixture checklist. An unticked box does not submit, so every row the
+          form shows also sends a hidden `listed` — the server tells "unticked"
+          from "not shown" by that. The softener row mirrors has_water_softener
+          and is locked here until its regeneration time exists. #}
+      <div class="sett-card" id="sett-fixture-checklist">
+        <h3 class="sett-card-title">Fixtures in this home</h3>
+        <p style="margin:.25rem 0 .75rem">
+          Untick a fixture this home does not have and the add-on stops naming
+          it: events it would have called that read as <em>Other</em>, and it
+          leaves the label lists, until you tick it again. Your own labels are
+          never changed. The <em>optional</em> ones are off to begin with — tick
+          one to label it yourself; nothing names it automatically, and the
+          learned matching picks it up from your labels. Saving re-checks past
+          events in the background.
+        </p>
+        <form method="post" action="{{ ingress_path }}/settings/fixture-checklist">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          {% for f in fixture_checklist %}
+          <div class="sett-toggle-row">
+            <div>
+              <span class="sett-toggle-label">{{ f.label }}</span>
+              {% if f.optional %}
+              <span class="sett-toggle-desc">optional — named only from your labels</span>
+              {% endif %}
+              {% if f.disabled_reason %}
+              <span class="sett-toggle-desc">Off —
+                {{ f.disabled_reason }}</span>
+              {% elif f.type == 'water_softener' %}
+              <span class="sett-toggle-desc">same switch as “I have a water softener” above</span>
+              {% endif %}
+            </div>
+            <label class="toggle"{% if f.disabled_reason %} style="opacity:.5"{% endif %}>
+              {% if not f.disabled_reason %}<input type="hidden" name="listed" value="{{ f.type }}">{% endif %}
+              <input type="checkbox" name="present" value="{{ f.type }}"
+                     {% if f.present %}checked{% endif %}
+                     {% if f.disabled_reason %}disabled{% endif %}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          {% endfor %}
+          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:.75rem">Save</button>
+        </form>
+      </div>
     </div>
 
+
     {# ── Data Retention ────────────────────────────────────────────── #}
-    <div class="sett-section sett-adv-section" id="sett-retention" style="display:none">
-      <div class="sett-adv-banner">
-        <span>⚙</span>
-        <div class="sett-adv-banner-inner">
-          <strong>Installer settings</strong>
-          Changes here affect how much historical data is stored and when it is pruned.
-        </div>
-      </div>
+    <div class="sett-section" id="sett-retention" style="display:none">
       <h2 class="sett-section-title">Data Retention</h2>
       <p class="sett-section-desc">
         Controls how much historical data is kept. The system prunes old records
@@ -1173,48 +1279,6 @@
             <span style="font-size:13px">Enable automatic nightly pruning</span>
           </div>
 
-          <hr style="border:none;border-top:1px solid var(--border);margin:.75rem 0">
-          <h3 class="sett-card-title">Automatic Backup</h3>
-          <p class="sett-card-desc">
-            Writes a Quick Restore JSON to the filesystem on a weekly schedule.
-            Keeps the 4 most recent files. Requires SSH or Samba access to <code>/share/</code>.
-          </p>
-
-          <div style="display:flex;align-items:center;gap:.5rem;margin-bottom:.75rem">
-            <label class="toggle">
-              <input type="checkbox" name="auto_backup_enabled" value="1"
-                     {% if retention.auto_backup_enabled %}checked{% endif %}>
-              <span class="toggle-slider"></span>
-            </label>
-            <span style="font-size:13px">Enable weekly auto-backup</span>
-          </div>
-
-          <div class="sett-form-grid" style="margin-bottom:.75rem">
-            <div class="sett-form-group">
-              <label for="auto_backup_path">Backup directory</label>
-              <input type="text" id="auto_backup_path" name="auto_backup_path"
-                     value="{{ retention.auto_backup_path or '/share/water_monitor_backups' }}"
-                     placeholder="/share/water_monitor_backups">
-            </div>
-            <div class="sett-form-group">
-              <label for="auto_backup_day_of_week">Run on</label>
-              <select id="auto_backup_day_of_week" name="auto_backup_day_of_week">
-                {% for i, day in [(0,'Monday'),(1,'Tuesday'),(2,'Wednesday'),
-                                  (3,'Thursday'),(4,'Friday'),(5,'Saturday'),(6,'Sunday')] %}
-                <option value="{{ i }}"
-                  {% if (retention.auto_backup_day_of_week or 0)|int == i %}selected{% endif %}>
-                  {{ day }}
-                </option>
-                {% endfor %}
-              </select>
-            </div>
-          </div>
-
-          {% if retention.last_auto_backup_at %}
-          <p class="muted" style="font-size:.8rem">
-            Last auto-backup: {{ retention.last_auto_backup_at[:16] }}
-          </p>
-          {% endif %}
           {% if retention.last_pruned_at %}
           <p class="muted" style="font-size:.8rem">
             Last pruned: {{ retention.last_pruned_at[:16] }}
@@ -1229,8 +1293,11 @@
         </form>
       </div>
 
-      <div class="sett-card">
-        <h3 class="sett-card-title">Re-evaluate unsteady-pressure events</h3>
+      <p class="muted" style="font-size:.85rem">Automatic weekly backup is on the
+        <a href="{{ ingress_path }}/backup">Backup</a> page.</p>
+
+      <details class="sett-card sett-fold">
+        <summary>Re-evaluate unsteady-pressure events <span class="muted">— maintenance</span></summary>
         <p class="sett-card-desc">
           Re-applies the current unsteady-pressure (pulsing-supply) thresholds to every
           past event that has a stored diagnostic. Use after the detector is re-tuned so
@@ -1242,41 +1309,27 @@
           <button type="button" class="btn btn-secondary btn-sm"
                   onclick="reprocessDegraded(event)">Re-evaluate now</button>
         </div>
-      </div>
+      </details>
     </div>
 
     {# ── Re-run Setup ──────────────────────────────────────────────── #}
-    <div class="sett-section sett-adv-section" id="sett-resetup" style="display:none">
-      <div class="sett-adv-banner">
-        <span>⚠</span>
-        <div class="sett-adv-banner-inner">
-          <strong>Destructive operation</strong>
-          Re-running the wizard lets you re-search for a device and
-          re-confirm entity mappings. Existing event history is kept, but
-          circuit configuration will be overwritten when you complete the
-          wizard.
-        </div>
-      </div>
+    <div class="sett-section" id="sett-resetup" style="display:none">
       <h2 class="sett-section-title">Re-run Setup Wizard</h2>
       <p class="sett-section-desc">
-        Setup mutations are normally locked after initial setup so a stray
-        POST cannot wipe your configuration. Use this to deliberately
-        unlock the wizard — for example after swapping hardware or moving
-        to a new Home Assistant instance. We strongly recommend downloading
-        a backup first.
+        For swapping the ESP board or moving to a new Home Assistant. Setup is
+        locked after the first run so nothing can change it by accident; this
+        unlocks it until you finish the wizard again. Download a backup first.
       </p>
 
       <div class="sett-card">
-        <p style="font-size:.9rem;margin-bottom:.75rem">
-          When you confirm:
-        </p>
-        <ul style="font-size:.85rem;margin-left:1.25rem;line-height:1.6">
-          <li>The setup wizard re-opens at step&nbsp;0 (New&nbsp;/&nbsp;Restore).</li>
-          <li>You can re-discover a device and re-confirm entity mappings.</li>
-          <li>Setup re-locks itself automatically when you finish the wizard.</li>
-          <li>Event history, training data, and clusters are preserved
-              unless you choose <em>Restore from backup</em>.</li>
-        </ul>
+        <p style="font-size:.9rem;margin-bottom:.4rem"><strong>Always kept:</strong>
+          event history, your labels and water totals.</p>
+        <p style="font-size:.9rem;margin-bottom:.4rem"><strong>Same ESP device:</strong>
+          fixture groups and learning are kept too; you only re-confirm entities,
+          names and home details.</p>
+        <p style="font-size:.9rem;margin-bottom:.75rem;color:var(--amber-text)">
+          <strong>Different ESP device:</strong> fixture groups are rebuilt and a new
+          learning period starts.</p>
 
         <div style="display:flex;gap:.5rem;margin-top:1rem;flex-wrap:wrap">
           <a href="{{ ingress_path }}/backup/export" class="btn btn-secondary btn-sm" target="_blank">
@@ -1290,58 +1343,15 @@
     </div>
 
     {% if dev_tools %}
-    {# ── Dev Tools (gated by the dev_tools add-on option) ──────────── #}
+    {# ── Diagnostics (gated by the dev_tools add-on option) ────────── #}
     <div class="sett-section" id="sett-dev" style="display:none">
-      <h2 class="sett-section-title">🛠 Dev Tools</h2>
+      <h2 class="sett-section-title">🛠 Diagnostics</h2>
       <p class="sett-section-desc">
-        Testing-only utilities, hidden unless the <code>dev_tools</code> add-on
-        option is enabled. Recalibration (per circuit, above) remains the normal
-        long-term mechanism.
+        Read-outs for checking how the monitor is tuned, shown only when the
+        <code>dev_tools</code> add-on option is on. Nothing a household needs lives
+        here: re-train and re-fit are on each circuit's Learning tab, duplicated
+        spans on Water Use, and Reprocess range on History.
       </p>
-      {#- Fixture checklist. An unticked box does not submit, so every row the
-          form shows also sends a hidden `listed` — the server tells "unticked"
-          from "not shown" by that. The softener row mirrors has_water_softener
-          and is locked here until its regeneration time exists. #}
-      <div class="sett-card" id="sett-fixture-checklist">
-        <h3 class="sett-card-title">Fixtures in this home</h3>
-        <p style="margin:.25rem 0 .75rem">
-          Untick a fixture this home does not have and the add-on stops naming
-          it: events it would have called that read as <em>Other</em>, and it
-          leaves the label lists, until you tick it again. Your own labels are
-          never changed. The <em>optional</em> ones are off to begin with — tick
-          one to label it yourself; nothing names it automatically, and the
-          learned matching picks it up from your labels. Saving re-checks past
-          events in the background.
-        </p>
-        <form method="post" action="{{ ingress_path }}/settings/dev/fixture-checklist">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          {% for f in fixture_checklist %}
-          <div class="sett-toggle-row">
-            <div>
-              <span class="sett-toggle-label">{{ f.label }}</span>
-              {% if f.optional %}
-              <span class="sett-toggle-desc">optional — named only from your labels</span>
-              {% endif %}
-              {% if f.disabled_reason %}
-              <span class="sett-toggle-desc">Off —
-                <a href="#water-softener" onclick="settNav('water-softener');return false">{{ f.disabled_reason }}</a></span>
-              {% elif f.type == 'water_softener' %}
-              <span class="sett-toggle-desc">same switch as the Water softener card</span>
-              {% endif %}
-            </div>
-            <label class="toggle"{% if f.disabled_reason %} style="opacity:.5"{% endif %}>
-              {% if not f.disabled_reason %}<input type="hidden" name="listed" value="{{ f.type }}">{% endif %}
-              <input type="checkbox" name="present" value="{{ f.type }}"
-                     {% if f.present %}checked{% endif %}
-                     {% if f.disabled_reason %}disabled{% endif %}>
-              <span class="toggle-slider"></span>
-            </label>
-          </div>
-          {% endfor %}
-          <button type="submit" class="btn btn-primary btn-sm" style="margin-top:.75rem">Save</button>
-        </form>
-      </div>
-
       {#- Read-only: each circuit's fitted sparkline cuts (sparkline_tiers.py). #}
       <div class="sett-card" id="sett-sparkline-tiers">
         <h3 class="sett-card-title">Sparkline size tiers</h3>
@@ -1371,83 +1381,6 @@
           </div>
         </div>
         {% endfor %}
-      </div>
-
-      <div class="sett-card">
-        <h3 class="sett-card-title">Re-train rule calibration</h3>
-        <p style="margin:.25rem 0 .75rem">
-          Instantly re-fit + re-lock the per-home rule bands from the CURRENT
-          labels — no new learning period. Runs the same activation fit+freeze
-          (sanity gate included) and re-types events. The fit-vs-fallback result
-          is shown as a toast.
-        </p>
-        {% for c in circuits %}
-        <div
-             style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
-          <div>
-            <strong>{{ c.display_name }}</strong>
-            <div class="muted" style="font-size:.85em">
-              Learning completed: {{ c.last_completed or '—' }}
-              {% if c.calibration %}
-                · Locked {{ c.calibration.locked_at or '—' }}
-                ({{ c.calibration.source or '—' }},
-                {{ c.calibration.fit_count }} band{{ '' if c.calibration.fit_count == 1 else 's' }} fit)
-              {% else %}
-                · not yet locked
-              {% endif %}
-            </div>
-          </div>
-          <form method="post"
-                action="{{ ingress_path }}/settings/dev/retrain/{{ c.circuit }}"
-                style="margin:0">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-secondary btn-sm">Re-train now</button>
-          </form>
-        </div>
-        {% endfor %}
-      </div>
-
-      <div class="sett-card">
-        <h3 class="sett-card-title">Re-fit the learned model</h3>
-        <p style="margin:.25rem 0 .75rem">
-          Re-fits the learned classifier from your current labels straight away,
-          instead of waiting for the weekly pass. This forces a <em>decision</em>,
-          not a swap: the new fit only takes over if it measures at least as well
-          as the one already running, and otherwise the current one keeps serving.
-          Either way the result appears as a toast. Needs about a hundred of your
-          own labels on the circuit before there is anything to fit; the weekly
-          run still happens as normal.
-        </p>
-        {% for c in circuits %}
-        <div
-             style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
-          <div><strong>{{ c.display_name }}</strong></div>
-          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
-            <form method="post"
-                  action="{{ ingress_path }}/settings/dev/retrain-model/{{ c.circuit }}"
-                  style="margin:0">
-              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-secondary btn-sm">Re-fit now</button>
-            </form>
-            {#- The undo. Restores the model that was serving before the
-                last swap; the events that model would answer differently are
-                re-checked, and the action is recorded beside the automatic
-                decisions. #}
-            <form method="post"
-                  action="{{ ingress_path }}/settings/dev/rollback-model/{{ c.circuit }}"
-                  style="margin:0"
-                  onsubmit="return confirm('Put the previous learned model back into service for {{ c.display_name }}?');">
-              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-ghost btn-sm">Restore previous model</button>
-            </form>
-          </div>
-        </div>
-        {% endfor %}
-        <p style="margin:.5rem 0 0">
-          <em>Restore previous model</em> puts back the model that was running
-          before the last change-over, if one is retained, and re-checks the
-          events it would answer differently.
-        </p>
       </div>
 
       <div class="sett-card">
@@ -1605,82 +1538,6 @@
         </div>
         {% endfor %}
       </div>
-
-      <div class="sett-card">
-        <h3 class="sett-card-title">Duplicated spans</h3>
-        <p style="margin:.25rem 0 .75rem">
-          Spans where the add-on recorded the same water twice and both copies
-          still count. Those inside Home Assistant's history window can be rebuilt
-          from that history (your own labels are never removed — a span they block
-          is refused, not forced); older ones are listed only. Rebuilt events arrive
-          through the live pipeline, so this list updates on the next page load.
-        </p>
-        {% for c in circuits %}
-        {% set og = overlap_repair.get(c.circuit) if overlap_repair else none %}
-        <div style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
-          <div><strong>{{ c.display_name }}</strong>
-            {%- if og and og.groups %} <span>— {{ og.groups|length }} span(s), about
-              {{ og.litres }} L counted twice, {{ og.rebuildable }} rebuildable</span>
-            {%- else %} <span>— none on the books</span>{% endif %}</div>
-          {% if og and og.rebuildable %}
-          <form method="post" action="{{ ingress_path }}/settings/dev/rebuild-overlaps/{{ c.circuit }}"
-                style="margin:0"
-                onsubmit="return confirm('Rebuild up to 10 duplicated spans on {{ c.display_name }} from Home Assistant history? Your own labels are never removed.');">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-secondary btn-sm">Rebuild duplicated spans</button>
-          </form>
-          {% endif %}
-        </div>
-        {% if og and og.groups %}
-        <table style="width:100%;font-size:.82em;border-collapse:collapse;margin:.2rem 0 .8rem">
-          <thead><tr style="text-align:left;opacity:.7"><th>Span (UTC)</th><th>Events</th><th>Counted twice</th><th>State</th><th></th></tr></thead>
-          <tbody>
-          {% for g in og.groups[:12] %}
-          <tr><td>{{ g.span_start[:16]|replace('T', ' ') }} → {{ g.span_end[11:16] }}</td>
-              <td>{{ g.n }}</td><td>{{ g.excess_l }} L</td><td>{{ g.state|replace('_', ' ') }}</td>
-              <td>{% if g.within_retention %}rebuildable{% else %}older than history{% endif %}</td></tr>
-          {% endfor %}
-          {% if og.groups|length > 12 %}<tr><td colspan="5">… and {{ og.groups|length - 12 }} more</td></tr>{% endif %}
-          </tbody>
-        </table>
-        {% endif %}
-        {% endfor %}
-      </div>
-
-      <div class="sett-card">
-        <h3 class="sett-card-title">Reprocess range</h3>
-        <p style="margin:.25rem 0 .75rem">
-          Delete a circuit's auto events in a date range and rebuild them from HA
-          flow history — the bulk counterpart to the per-event <em>Reprocess</em>
-          on the History event modal. Fixes a garbled/unclosed event that absorbed
-          a whole day. Your labelled / classified / ignored events are kept, and
-          re-imported events appear shortly as they finish processing.
-        </p>
-        {% for c in circuits %}
-        <div
-             style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
-          <strong>{{ c.display_name }}</strong>
-          <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
-            <input type="date" id="repro-start-{{ c.circuit }}"
-                   aria-label="Range start" style="font-size:.85em;padding:2px 4px">
-            <span class="muted">→</span>
-            <input type="date" id="repro-end-{{ c.circuit }}"
-                   aria-label="Range end" style="font-size:.85em;padding:2px 4px">
-            <button type="button" class="btn btn-secondary btn-sm"
-                    onclick="devReimportRange('{{ c.circuit }}')">🔄 Reprocess range</button>
-          </div>
-        </div>
-        {% endfor %}
-        <script>
-        // Start/end push each other like the History pickers (no locking bounds).
-        document.querySelectorAll('input[id^="repro-start-"]').forEach(function (s) {
-          const e = document.getElementById(s.id.replace('repro-start-', 'repro-end-'));
-          if (!e) return;
-          s.addEventListener('change', function () { if (e.value && s.value > e.value) e.value = s.value; });
-          e.addEventListener('change', function () { if (s.value && e.value < s.value) s.value = e.value; });
-        });
-        </script>
-      </div>
     </div>
     {% endif %}
 
@@ -1698,9 +1555,9 @@
       when you complete the wizard.
     </p>
     <p class="muted" style="font-size:.85rem">
-      Event history and training data are preserved unless you pick
-      <em>Restore from backup</em> on the first step. We still recommend
-      downloading a backup before continuing.
+      Event history and labels are always kept. Picking the same ESP device
+      keeps fixture groups and learning too; a different device rebuilds them.
+      We still recommend downloading a backup before continuing.
     </p>
     <form method="post" action="{{ ingress_path }}/settings/setup/unlock"
           style="margin:0">
@@ -1985,8 +1842,9 @@ function _calClose() {
 }
 
 // ── Circuit sub-tab navigation ─────────────────────────────────────────────
+const SETT_TABS = ['basics', 'alerts', 'learning', 'hardware'];
 function settSubNav(circIdx, tab) {
-  ['config', 'detection', 'advanced'].forEach(t => {
+  SETT_TABS.forEach(t => {
     const panel = document.getElementById('sttab-' + circIdx + '-' + t);
     const btn   = document.getElementById('sttab-btn-' + circIdx + '-' + t);
     if (panel) panel.style.display = t === tab ? '' : 'none';
@@ -1998,70 +1856,37 @@ function settSubNav(circIdx, tab) {
 }
 
 // ── Sidebar navigation ─────────────────────────────────────────────────────
+// Old deep links (bookmarks, redirects, other pages) → where that content lives now.
+const SETT_ALIASES = {'water-softener': 'fixtures', 'advanced': 'profile'};
 function settNav(id) {
-  // The dev buttons redirect to "#sett-dev" (the section's own id); a bare
-  // section name is what the sidebar passes. Accept both.
+  // Redirects may carry the section's own id ("sett-dev"); accept both.
   if (id.startsWith('sett-')) id = id.slice(5);
+  id = SETT_ALIASES[id] || id;
+  if (!document.getElementById('sett-' + id)) id = 'profile';
   document.querySelectorAll('.sett-section').forEach(el => el.style.display = 'none');
   document.querySelectorAll('.sett-nav-btn').forEach(el => el.classList.remove('active'));
-  const section = document.getElementById('sett-' + id);
-  if (section) section.style.display = '';
+  document.getElementById('sett-' + id).style.display = '';
   const btn = document.getElementById('sett-btn-' + id);
   if (btn) btn.classList.add('active');
   history.replaceState(null, '', '#' + id);
 }
 
-// ── Basic / Advanced mode ───────────────────────────────────────────────────
-function _applySettMode(mode) {
-  const layout = document.querySelector('.sett-layout');
-  if (!layout) return;
-  layout.dataset.settMode = mode;
-  localStorage.setItem('wm_settings_mode', mode);
-  const btn = document.getElementById('sett-mode-btn');
-  if (btn) btn.textContent = mode === 'basic' ? '⚙ Show Advanced' : '⚙ Hide Advanced';
-  if (mode === 'basic') {
-    const advSections = ['general', 'retention'];
-    const current = location.hash.slice(1);
-    if (advSections.includes(current)) settNav('profile');
-  }
-}
-
-function toggleSettMode() {
-  const layout = document.querySelector('.sett-layout');
-  const current = layout ? (layout.dataset.settMode || 'basic') : 'basic';
-  _applySettMode(current === 'basic' ? 'advanced' : 'basic');
-}
-
 document.addEventListener('DOMContentLoaded', () => {
-  const savedMode = localStorage.getItem('wm_settings_mode') || 'basic';
-  _applySettMode(savedMode);
-
-  const id = location.hash.slice(1) || 'profile';
-  // Sections under "Advanced" are hidden in basic mode. If the user lands
-  // on one (e.g. via the "Setup is locked" banner deep-linking to #resetup),
-  // force Advanced mode on so the section is actually visible.
-  const advSections = ['general', 'retention', 'resetup'];
-  if (advSections.includes(id) && savedMode !== 'advanced') {
-    _applySettMode('advanced');
-  }
+  // A circuit link may name its tab: #circuit-main/alerts.
+  const [id, tab] = (location.hash.slice(1) || 'profile').split('/');
   settNav(id);
 
-  // Initialize all circuit sub-tabs to Config
   document.querySelectorAll('.sett-subtab-strip').forEach(strip => {
     const circIdx = strip.querySelector('[id^="sttab-btn-"]')
       ?.id.split('-')[2];
-    if (circIdx) settSubNav(Number(circIdx), 'config');
+    if (circIdx) settSubNav(Number(circIdx), 'basics');
   });
-
-  // #maintenance → open first circuit section + Detection sub-tab
-  if (location.hash === '#maintenance') {
-    const firstStrip = document.querySelector('.sett-subtab-strip');
-    if (firstStrip) {
-      const circIdx = firstStrip.querySelector('[id^="sttab-btn-"]')
-        ?.id.split('-')[2];
-      if (circIdx) settSubNav(Number(circIdx), 'detection');
-    }
+  if (tab && SETT_TABS.includes(tab)) {
+    const strip = document.querySelector('#sett-' + id + ' .sett-subtab-strip');
+    const circIdx = strip?.querySelector('[id^="sttab-btn-"]')?.id.split('-')[2];
+    if (circIdx) settSubNav(Number(circIdx), tab);
   }
+
 
   // Recalibration modal intercept
   document.querySelectorAll('.recal-form').forEach(form => {

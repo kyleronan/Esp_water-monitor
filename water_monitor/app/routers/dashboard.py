@@ -181,6 +181,7 @@ async def dashboard(request: Request):
         "page":                "dashboard",
         "profile":             profile,
         "away_mode":           profile.get("away_mode", False),
+        "plumbing_min":        dashboard_payload.get("plumbing_min"),
         "circuit_type_labels": CIRCUIT_TYPE_LABELS,
         "pump_banner":         pump_banner,
         "supply_banner":       supply_banner,
@@ -338,6 +339,18 @@ def _build_dashboard_sync_payload(db, circuits, get_home_profile,
     except Exception:
         nights = []
 
+    # "Plumbing work" mode = an exclusion window open on any circuit.
+    plumbing_min = None
+    try:
+        from ..database import get_active_exclusion_window
+        for c in circuits:
+            w = get_active_exclusion_window(db, c.circuit)
+            if w is not None:
+                plumbing_min = max(plumbing_min or 0,
+                                   int(w["minutes_remaining"] or 0) + 1)
+    except Exception:
+        plumbing_min = None
+
     return {
         "chart_data":    chart_data,
         "profile":       profile,
@@ -346,6 +359,7 @@ def _build_dashboard_sync_payload(db, circuits, get_home_profile,
         "pump_banner":   pump_banner,
         "supply_banner": supply_banner,
         "nights":        nights,
+        "plumbing_min":  plumbing_min,
     }
 
 

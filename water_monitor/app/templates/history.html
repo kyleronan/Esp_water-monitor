@@ -249,6 +249,38 @@
   </form>
 </div>
 
+{#- Bulk counterpart to the per-event Reprocess in the event modal. #}
+{% if is_admin %}
+<details class="sett-card sett-fold" style="margin:0 0 1rem">
+  <summary>Rebuild a date range from Home Assistant history
+    <span class="muted">— fixes a garbled event that swallowed a whole day</span></summary>
+  <p class="sett-card-desc">Deletes the circuit's automatic events in the range and
+    rebuilds them from Home Assistant's flow history. Your labelled, classified and
+    ignored events are kept; rebuilt events appear shortly.</p>
+  {% for ch in circuit_history %}
+  <div style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
+    <strong>{{ ch.display_name }}</strong>
+    <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
+      <input type="date" id="repro-start-{{ ch.circuit }}" aria-label="Range start">
+      <span class="muted">→</span>
+      <input type="date" id="repro-end-{{ ch.circuit }}" aria-label="Range end">
+      <button type="button" class="btn btn-secondary btn-sm"
+              onclick="devReimportRange('{{ ch.circuit }}')">🔄 Reprocess range</button>
+    </div>
+  </div>
+  {% endfor %}
+  <script>
+  // Start/end push each other like the History pickers (no locking bounds).
+  document.querySelectorAll('input[id^="repro-start-"]').forEach(function (s) {
+    const e = document.getElementById(s.id.replace('repro-start-', 'repro-end-'));
+    if (!e) return;
+    s.addEventListener('change', function () { if (e.value && s.value > e.value) e.value = s.value; });
+    e.addEventListener('change', function () { if (s.value && e.value < s.value) s.value = e.value; });
+  });
+  </script>
+</details>
+{% endif %}
+
 <script>
 /* Filter bar: dual-range slider enhancement.
    The number inputs are the real named form fields (no-JS fallback). Each

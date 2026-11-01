@@ -690,6 +690,11 @@ def save_discovery(
     now = datetime.now(timezone.utc).isoformat()
 
     with db:
+        # Re-running the wizard on the SAME device keeps the home's fixtures
+        # and learning; only a different device starts them over.
+        prev = db.execute(
+            "SELECT ha_device_id FROM device_config WHERE id = 1").fetchone()
+        same_device = bool(prev and prev[0] and prev[0] == result.device.id)
         db.execute("""
             UPDATE device_config SET
                 ha_device_id = ?,
@@ -704,18 +709,20 @@ def save_discovery(
 
         db.execute("DELETE FROM circuit_entity_map")
 
-        # Clear fixture data from the previous setup so stale clusters and
-        # fixtures don't bleed into the new setup's labelling flow.
-        db.execute("DELETE FROM fixture_clusters")
-        # fixture_ha_entity_map and fixture_daily_summary reference fixtures(id)
-        # without ON DELETE CASCADE, so they must be cleared first. MQTT
-        # Discovery entities already published to HA are NOT retracted here.
-        db.execute("DELETE FROM fixture_daily_summary")
-        # events.fixture_id references fixtures(id) with no ON DELETE action,
-        # so events must be unlinked BEFORE fixtures are deleted.
-        db.execute("UPDATE events SET cluster_id = NULL, fixture_id = NULL")
-        db.execute("DELETE FROM fixtures")
-        db.execute("UPDATE training_state SET state = 'idle'")
+        if not same_device:
+            # Clear fixture data from the previous setup so stale clusters and
+            # fixtures don't bleed into the new setup's labelling flow.
+            db.execute("DELETE FROM fixture_clusters")
+            # fixture_ha_entity_map and fixture_daily_summary reference
+            # fixtures(id) without ON DELETE CASCADE, so they must be cleared
+            # first. MQTT Discovery entities already published to HA are NOT
+            # retracted here.
+            db.execute("DELETE FROM fixture_daily_summary")
+            # events.fixture_id references fixtures(id) with no ON DELETE
+            # action, so events must be unlinked BEFORE fixtures are deleted.
+            db.execute("UPDATE events SET cluster_id = NULL, fixture_id = NULL")
+            db.execute("DELETE FROM fixtures")
+            db.execute("UPDATE training_state SET state = 'idle'")
 
         for circuit, matches in result.circuit_matches.items():
             for m in matches:

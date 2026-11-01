@@ -2,16 +2,18 @@
 Setup wizard router.
 
 Handles the first-run configuration flow:
-  Step 1 — Search for the ESP device by name
-  Step 2 — Confirm device (or pick from suggestions)
-  Step 3 — Review discovered entities (fix any unmatched)
-  Step 4 — Home details (bathrooms, floors, occupants, supply type)
-  Step 5 — Complete setup and start calibration
+  Step 0  — Start: new setup or restore from backup
+  Step 1  — Find the ESP device by name (step 2: pick from suggestions)
+  Step 3  — Check the discovered entities (fix any unmatched)
+  Step 3b — Name and classify circuits
+  Step 5  — Your home: display units, home details, fixtures; finishes setup
+            and starts calibration
+  Step 6  — Done
 """
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse
@@ -40,6 +42,7 @@ from ..database import (
     get_write_lock,
     normalize_events_utc,
     run_db,
+    set_fixture_presence,
     set_circuit_type,
     set_valve_type,
     transaction,
@@ -70,8 +73,8 @@ def _block_if_setup_complete(request: Request):
 
     Returns the setup landing page (step 0) with `setup_locked=True` so the
     template can show an error banner pointing the user at Settings →
-    Advanced → "Re-run setup wizard". A silent redirect would leave the
-    user stranded on the dashboard with no idea why their POST disappeared.
+    Re-run Setup. A silent redirect would leave the user stranded on the
+    dashboard with no idea why their POST disappeared.
     """
     orch = _orch(request)
     if orch and getattr(orch, "setup_complete", False):
@@ -85,7 +88,7 @@ def _block_if_setup_complete(request: Request):
         )
         # 409 Conflict — request well-formed, but current state forbids
         # it (initial setup already complete; rerun goes through
-        # Settings → Advanced → Re-run Setup).
+        # Settings → Re-run Setup).
         return _tmpl(request).TemplateResponse("setup.html", {
             "request": request,
             "step": 0,
@@ -388,6 +391,10 @@ async def setup_select(
 # ------------------------------------------------------------------
 @router.get("/discover/{device_id}", response_class=HTMLResponse)
 async def setup_discover(device_id: str, request: Request, error: str = ""):
+    # This GET writes (save_discovery below), so it is locked like the POSTs.
+    blocked = _block_if_setup_complete(request)
+    if blocked is not None:
+        return blocked
     orch = _orch(request)
     circuits = [c.circuit for c in orch._cfg.circuits]
 
@@ -584,6 +591,7 @@ def _step3b_template_context(orch, **extra):
 
     Pulls current values from circuit_profile so the form pre-fills
     correctly on re-render (initial load AND validation-error re-render).
+    Runs on the DB worker (run_db).
     """
     from ..fixtures import (CIRCUIT_TYPES, CIRCUIT_TYPE_LABELS,
                             CIRCUIT_TYPE_HELP,
@@ -606,6 +614,8 @@ def _step3b_template_context(orch, **extra):
         "valve_types":         VALVE_TYPES,
         "valve_type_labels":   VALVE_TYPE_LABELS,
         "valve_type_help":     VALVE_TYPE_HELP,
+        # Back goes to the bound device's entity check.
+        "device_id":           (get_device_config(orch.db) or {}).get("ha_device_id"),
         "page":                "setup",
     }
     ctx.update(extra)
@@ -616,7 +626,7 @@ def _step3b_template_context(orch, **extra):
 async def setup_circuit_names(request: Request):
     """Step 3b — let the user name and classify their circuits."""
     orch = _orch(request)
-    ctx = _step3b_template_context(orch)
+    ctx = await run_db(_step3b_template_context, orch)
     ctx["request"] = request
     return _tmpl(request).TemplateResponse("setup.html", ctx)
 
@@ -677,7 +687,7 @@ async def setup_circuit_names_save(request: Request):
 
     # ── (2) Bail BEFORE any write if validation failed ──
     if errors:
-        ctx = _step3b_template_context(orch, errors=errors)
+        ctx = await run_db(_step3b_template_context, orch, errors=errors)
         ctx["request"] = request
         return _tmpl(request).TemplateResponse("setup.html", ctx)
 
@@ -717,81 +727,126 @@ async def setup_circuit_names_save(request: Request):
         )
 
     if errors:
-        ctx = _step3b_template_context(orch, errors=errors)
+        ctx = await run_db(_step3b_template_context, orch, errors=errors)
         ctx["request"] = request
         return _tmpl(request).TemplateResponse("setup.html", ctx)
 
     await orch.reload_circuit_labels_async()
     await orch.reload_circuit_profiles_async()
     log.info("Setup: circuit names, types, and valve types saved")
-    return ingress_redirect(request, "/setup/units")
+    return ingress_redirect(request, "/setup/home")
 
 
 # ------------------------------------------------------------------
-# Step 4 — home details form
+# Step 5 — Your home (display units + home details + fixtures)
 # ------------------------------------------------------------------
 
-
+# The units step was folded into "Your home"; old links land there.
 @router.get("/units", response_class=HTMLResponse)
 async def setup_units(request: Request):
-    """Step 4 — choose preferred display units."""
-    orch = _orch(request)
-    from ..units import load_unit_context, FLOW_OPTIONS, PRESSURE_OPTIONS
-    profile, uc = await run_db(
-        lambda: (dict(get_home_profile(orch.db) or {}),
-                 load_unit_context(orch.db)))
-    return _tmpl(request).TemplateResponse("setup.html", {
-        "request":          request,
-        "step":             4,
-        "profile":          profile,
-        "flow_key":         uc["flow_key"],
-        "pressure_key":     uc["pressure_key"],
-        "flow_options":     list(FLOW_OPTIONS.keys()),
-        "pressure_options": list(PRESSURE_OPTIONS.keys()),
-        "flow_option_labels":     {k: v["label"] for k, v in FLOW_OPTIONS.items()},
-        "pressure_option_labels": {k: v["label"] for k, v in PRESSURE_OPTIONS.items()},
-        "ha_detected":      True,   # we always pre-fill from HA detection
-    })
+    return ingress_redirect(request, "/setup/home")
 
 
 @router.post("/units")
 async def setup_units_save(request: Request):
-    """Save display unit preferences and advance to home details."""
-    blocked = _block_if_setup_complete(request)
-    if blocked is not None:
-        return blocked
-    from ..units import FLOW_OPTIONS, PRESSURE_OPTIONS, invalidate_unit_cache
-    orch = _orch(request)
-    form = await request.form()
-    flow_key     = form.get("flow_unit", "L/min")
-    pressure_key = form.get("pressure_unit", "psi")
-    if flow_key     not in FLOW_OPTIONS:     flow_key     = "L/min"
-    if pressure_key not in PRESSURE_OPTIONS: pressure_key = "psi"
-
-    def _save_units():
-        # Write + commit in one DB-thread callable.
-        orch.db.execute(
-            "UPDATE home_profile SET flow_unit=?, pressure_unit=? WHERE id=1",
-            (flow_key, pressure_key),
-        )
-        orch.db.commit()
-
-    await run_db(_save_units)
-    invalidate_unit_cache()
-    log.info("Setup: units saved — flow=%s pressure=%s", flow_key, pressure_key)
     return ingress_redirect(request, "/setup/home")
+
+
+def _home_step_sync(orch) -> Dict[str, Any]:
+    """DB reads for the Your home step, in one DB-worker hop."""
+    from ..database import get_training_state
+    profile = dict(get_home_profile(orch.db) or {})
+    circuits = []
+    for c in orch._cfg.circuits:
+        ts = get_training_state(orch.db, c.circuit)
+        circuits.append({
+            "circuit":      c.circuit,
+            "display_name": c.label,
+            "circuit_type": get_circuit_type(orch.db, c.circuit,
+                                             default=c.circuit_type),
+            "state":        ts["state"] if ts else "idle",
+        })
+    return {"profile": profile, "circuits": circuits}
+
+
+async def _ha_unit_defaults(orch):
+    """(flow_key, pressure_key) HA's unit system maps to, or None when HA
+    did not answer with a volume unit."""
+    from ..units import defaults_from_ha
+    try:
+        ha_units = await orch.ha.get_ha_unit_system() if orch.ha else {}
+    except Exception as e:                                      # noqa: BLE001
+        log.debug("HA unit system unavailable: %s", e)
+        ha_units = {}
+    vol = (ha_units or {}).get("volume")
+    return defaults_from_ha(vol) if vol else None
+
+
+async def _home_step_context(request: Request, orch, *,
+                             overrides: Optional[Dict[str, Any]] = None,
+                             error: str = "") -> Dict[str, Any]:
+    """Template context for the Your home step. ``overrides`` re-fills the
+    form with what was submitted when the POST is re-rendered."""
+    from ..fixtures import (CHECKLIST_FIXTURE_TYPES, FIXTURE_TYPE_LABELS,
+                            OPTIONAL_FIXTURE_TYPES, resolve_fixture_presence)
+    from ..units import FLOW_OPTIONS, PRESSURE_OPTIONS
+    data = await run_db(_home_step_sync, orch)
+    profile = data["profile"]
+    profile.update(overrides or {})
+    flow_key = profile.get("flow_unit") or "L/min"
+    pressure_key = profile.get("pressure_unit") or "psi"
+    ha_defaults = await _ha_unit_defaults(orch)
+
+    # Fixture checklist rows. The softener row is the "I have a water
+    # softener" box below; irrigation only when a circuit is a zone.
+    presence = resolve_fixture_presence(profile.get("fixture_presence"),
+                                        profile.get("has_water_softener"))
+    has_zone = any(c["circuit_type"] == "zone" for c in data["circuits"])
+    fixtures = [
+        {"type": t, "label": FIXTURE_TYPE_LABELS[t], "present": presence[t],
+         "optional": t in OPTIONAL_FIXTURE_TYPES}
+        for t in CHECKLIST_FIXTURE_TYPES
+        if t != "water_softener" and (t != "irrigation_zone" or has_zone)
+    ]
+
+    # Same defaults the form inputs fall back to.
+    cal_days, _ = compute_suggested_calibration_days(
+        bathrooms_full=coerce_int(profile.get("bathrooms_full") or 1,
+                                  lo=0, hi=20, default=1),
+        bathrooms_half=coerce_int(profile.get("bathrooms_half") or 0,
+                                  lo=0, hi=20, default=0),
+        floors=coerce_int(profile.get("floors") or 1, lo=1, hi=10, default=1),
+        occupants=coerce_int(profile.get("occupants") or 2,
+                             lo=1, hi=30, default=2),
+        supply_type=profile.get("supply_type") or "mains",
+    )
+    return {
+        "request":          request,
+        "step":             5,
+        "profile":          profile,
+        "circuits":         data["circuits"],
+        "kept_circuits":    [c["display_name"] for c in data["circuits"]
+                             if c["state"] == "live"],
+        "fixtures":         fixtures,
+        "cal_days":         cal_days,
+        "flow_key":         flow_key,
+        "pressure_key":     pressure_key,
+        "flow_options":     list(FLOW_OPTIONS.keys()),
+        "pressure_options": list(PRESSURE_OPTIONS.keys()),
+        "flow_option_labels":     {k: v["label"] for k, v in FLOW_OPTIONS.items()},
+        "pressure_option_labels": {k: v["label"] for k, v in PRESSURE_OPTIONS.items()},
+        # Only claim auto-detection when HA answered and the units match it.
+        "ha_detected":      ha_defaults == (flow_key, pressure_key),
+        "error":            error,
+        "page":             "setup",
+    }
+
 
 @router.get("/home", response_class=HTMLResponse)
 async def setup_home_details(request: Request):
     orch = _orch(request)
-    profile = dict(await run_db(get_home_profile, orch.db) or {})
-    return _tmpl(request).TemplateResponse("setup.html", {
-        "request": request,
-        "step": 5,
-        "profile": profile,
-        "circuits": [c.circuit for c in orch._cfg.circuits],
-        "page": "setup",
-    })
+    return _tmpl(request).TemplateResponse(
+        "setup.html", await _home_step_context(request, orch))
 
 
 @router.post("/home")
@@ -802,6 +857,17 @@ async def setup_home_details_save(request: Request):
     orch = _orch(request)
     form = await request.form()
 
+    # Display units — an unknown or missing value keeps the stored one.
+    from ..units import FLOW_OPTIONS, PRESSURE_OPTIONS, invalidate_unit_cache
+    unit_updates = {}
+    if form.get("flow_unit") in FLOW_OPTIONS:
+        unit_updates["flow_unit"] = form.get("flow_unit")
+    if form.get("pressure_unit") in PRESSURE_OPTIONS:
+        unit_updates["pressure_unit"] = form.get("pressure_unit")
+
+    # Fixture checklist: `listed` names every row shown, `present` the ticked.
+    listed = form.getlist("listed")
+    present = form.getlist("present")
 
     # Bounded coercion — out-of-range submissions (negative bathrooms,
     # occupants=0, sqft=-1, build_year=99999) fall back to the listed
@@ -835,21 +901,29 @@ async def setup_home_details_save(request: Request):
     softener_circuit = (form.get("softener_circuit") or "").strip() or None
     softener_follows_dst = form.get("softener_clock_follows_dst") == "1"
     if has_softener and parse_hhmm_to_minutes(softener_start) is None:
-        return _tmpl(request).TemplateResponse("setup.html", {
-            "request": request, "step": 5, "page": "setup",
-            "profile": dict(await run_db(get_home_profile, orch.db) or {}),
-            "circuits": [c.circuit for c in orch._cfg.circuits],
-            "error": "Enter the water softener's regeneration start time "
-                     "(HH:MM, 24-hour).",
-        })
+        import json as _json
+        # Re-fill the form with what was submitted, not the stored profile.
+        overrides = {k: form.get(k) for k in (
+            "bathrooms_full", "bathrooms_half", "floors", "occupants",
+            "supply_type", "sqft", "build_year")}
+        overrides.update(unit_updates)
+        overrides.update(has_water_softener=1,
+                         softener_regen_start=softener_start,
+                         softener_circuit=softener_circuit)
+        if listed:
+            overrides["fixture_presence"] = _json.dumps(
+                {t: t in present for t in listed})
+        return _tmpl(request).TemplateResponse(
+            "setup.html", await _home_step_context(
+                request, orch, overrides=overrides,
+                error="Enter the water softener's regeneration start time "
+                      "(HH:MM, 24-hour)."))
 
     from datetime import datetime as _dt, timezone as _tzinfo
     softener_offset = (softener_offset_to_store(
         await run_db(get_home_profile, orch.db), softener_start,
         softener_follows_dst, get_home_timezone()) if has_softener else None)
-    await run_db(
-        update_home_profile,
-        orch.db,
+    _profile_fields = dict(
         bathrooms_full=bathrooms_full,
         bathrooms_half=bathrooms_half,
         sqft=sqft,
@@ -866,6 +940,17 @@ async def setup_home_details_save(request: Request):
         softener_clock_utc_offset_min=softener_offset,
         setup_complete=1,
     )
+
+    def _save_home():
+        update_home_profile(orch.db, **unit_updates, **_profile_fields)
+        if listed:
+            # Same JSON answers Settings stores; the softener row is
+            # has_water_softener above, so it is not mirrored here.
+            set_fixture_presence(orch.db, listed, present,
+                                 mirror_softener=False)
+
+    await run_db(_save_home)
+    invalidate_unit_cache()
 
     # Mark setup complete and reload entity IDs into live circuit configs
     await run_db(mark_setup_complete, orch.db)
@@ -932,7 +1017,7 @@ async def setup_home_details_save(request: Request):
             log.warning("Presence watcher sync after setup failed (non-fatal): %s", e)
 
     # Compute calibration duration from the home profile and auto-start
-    # training for every circuit.  The user sees the result on step 5.
+    # training for every circuit.  The user sees the result on step 6.
     cal_days, cal_reason = compute_suggested_calibration_days(
         bathrooms_full=bathrooms_full,
         bathrooms_half=bathrooms_half,
@@ -941,18 +1026,30 @@ async def setup_home_details_save(request: Request):
         supply_type=supply_type,
     )
 
+    started = 0
     if orch.training_manager:
+        from ..database import get_training_state
         for circuit_cfg in orch._cfg.circuits:
+            c = circuit_cfg.circuit
+            ts = await run_db(get_training_state, orch.db, c)
+            if ts and ts["state"] == "live":
+                # A re-run on the same device keeps what it has learned.
+                log.info("[%s] already live — learning kept, no new "
+                         "calibration", c)
+                continue
             try:
-                await orch.training_manager.start_calibration(
-                    circuit_cfg.circuit, calibration_days=cal_days)
-                log.info("[%s] calibration started — %d days (%s)",
-                         circuit_cfg.circuit, cal_days, cal_reason)
+                if await orch.training_manager.start_calibration(
+                        c, calibration_days=cal_days):
+                    started += 1
+                    log.info("[%s] calibration started — %d days (%s)",
+                             c, cal_days, cal_reason)
+                else:
+                    log.warning("[%s] calibration not started", c)
             except Exception as e:
-                log.warning("[%s] could not start calibration: %s",
-                            circuit_cfg.circuit, e)
+                log.warning("[%s] could not start calibration: %s", c, e)
 
-    log.info("Setup complete — calibration started (%d days)", cal_days)
+    log.info("Setup complete — calibration started on %d circuit(s) (%d days)",
+             started, cal_days)
     return ingress_redirect(
         request,
         f"/setup/complete?cal_days={cal_days}&cal_reason={cal_reason}"
@@ -960,7 +1057,7 @@ async def setup_home_details_save(request: Request):
 
 
 # ------------------------------------------------------------------
-# Step 5 — complete
+# Step 6 — complete
 # ------------------------------------------------------------------
 @router.get("/complete", response_class=HTMLResponse)
 async def setup_complete(request: Request):
@@ -975,24 +1072,32 @@ async def setup_complete(request: Request):
     training_info = {}
     for circuit_cfg in orch._cfg.circuits:
         if orch.training_manager:
-            info = orch.training_manager.get_training_info(circuit_cfg.circuit)
+            info = await run_db(orch.training_manager.get_training_info,
+                                circuit_cfg.circuit)
             training_info[circuit_cfg.circuit] = info
-            if not cal_days and info.get("calibration_days"):
+            # A live circuit kept its learning; its old period is not news.
+            if (not cal_days and info.get("state") != "live"
+                    and info.get("calibration_days")):
                 cal_days = info["calibration_days"]
 
+    circuits = [
+        {
+            "circuit":       c.circuit,
+            "display_name":  c.label,
+            "configured":    c.is_fully_configured,
+            "training":      training_info.get(c.circuit, {}),
+            # Calibration refuses to restart a live circuit (re-run on the
+            # same device), so it keeps what it learned.
+            "learning_kept": training_info.get(c.circuit, {}).get("state") == "live",
+        }
+        for c in orch._cfg.circuits
+    ]
     return _tmpl(request).TemplateResponse("setup.html", {
         "request":       request,
         "step":          6,
         "device_name":   cfg.get("ha_device_name") if cfg else "your device",
-        "circuits": [
-            {
-                "circuit":      c.circuit,
-                "display_name": c.label,
-                "configured":   c.is_fully_configured,
-                "training":     training_info.get(c.circuit, {}),
-            }
-            for c in orch._cfg.circuits
-        ],
+        "circuits":      circuits,
+        "any_learning":  any(not c["learning_kept"] for c in circuits),
         "cal_days":   (int(cal_days) if str(cal_days).isdigit() else 14) if cal_days else 14,
         "cal_reason": cal_reason,
         "page":       "setup",

@@ -529,6 +529,21 @@ class HaClient:
             log.warning("get_all_states failed: %s", e)
             return []
 
+    async def get_notify_services(self) -> List[str]:
+        """GET /api/services — the ``notify.*`` service names (no domain)."""
+        if not self._http:
+            return []
+        try:
+            async with self._http.get(f"{REST_URL}/services") as resp:
+                if resp.status != 200:
+                    return []
+                for d in await resp.json():
+                    if d.get("domain") == "notify":
+                        return sorted((d.get("services") or {}).keys())
+        except Exception as e:
+            log.warning("get_notify_services failed: %s", e)
+        return []
+
     async def get_ha_unit_system(self) -> Dict[str, str]:
         """
         GET /api/config — returns the HA unit system dict.

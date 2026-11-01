@@ -5,8 +5,9 @@
 
 {# ── Step progress indicator ──────────────────────────────────────── #}
 <div class="setup-steps">
-  {% set step_num = (step | string)[0] | int %}
-  {% for i, label in [(1,'Find Device'),(2,'Select'),(3,'Entities'),(4,'Units'),(5,'Your Home'),(6,'Done')] %}
+  {#- Screen → bar position: the device pick (2) is part of Find device. #}
+  {% set step_num = {0: 1, 1: 2, 2: 2, 3: 3, '3b': 4, 4: 5, 5: 5, 6: 6}.get(step, 1) %}
+  {% for i, label in [(1,'Start'),(2,'Find device'),(3,'Check entities'),(4,'Name circuits'),(5,'Your home'),(6,'Done')] %}
   <div class="setup-step {% if step_num == i %}active{% elif step_num > i %}done{% endif %}">
     <span class="step-num">{% if step_num > i %}✓{% else %}{{ i }}{% endif %}</span>
     <span class="step-label">{{ label }}</span>
@@ -26,9 +27,8 @@
     This installation has already completed initial setup, so the wizard
     will not modify the configuration. To re-run setup — for example after
     swapping hardware — open
-    <a href="{{ ingress_path }}/settings#resetup">Settings → Re-run Setup</a>
-    and use <strong>Re-run setup wizard</strong>. The system will prompt you
-    to download a backup first.
+    <a href="{{ ingress_path }}/settings#resetup">Settings → Re-run Setup</a>.
+    It asks you to download a backup first.
   </div>
   {% endif %}
 
@@ -121,8 +121,9 @@
   {% endif %}
 
   <form method="post" action="{{ ingress_path }}/setup/search" class="search-form">
+    <label for="device_name" style="display:block;font-weight:600;font-size:.875rem;margin-bottom:.35rem">ESP device name</label>
     <div class="search-row">
-      <input type="text" name="device_name"
+      <input type="text" id="device_name" name="device_name"
              value="{{ initial_name }}"
              placeholder="e.g. esp-water-shut-off-3"
              class="search-input" autofocus required>
@@ -134,6 +135,10 @@
     The device must already be connected to Home Assistant via the
     ESPHome integration before running this wizard.
   </p>
+
+  <div class="setup-step-actions">
+    <a href="{{ ingress_path }}/setup" class="btn btn-ghost btn-sm">← Back</a>
+  </div>
 </section>
 {% endif %}
 
@@ -171,7 +176,7 @@
       {% endfor %}
     </div>
     <div class="control-row" style="margin-top:1rem">
-      <a href="{{ ingress_path }}/setup" class="btn btn-secondary">← Back</a>
+      <a href="{{ ingress_path }}/setup/new" class="btn btn-secondary">← Back</a>
       <button type="submit" class="btn btn-primary">Select device</button>
     </div>
   </form>
@@ -251,6 +256,9 @@
           </tbody>
         </table>
         {% endfor %}
+        {% if prefix %}
+        <p class="muted" style="margin-top:.75rem">Detected device prefix: <code>{{ prefix }}</code></p>
+        {% endif %}
       </div>
     </details>
 
@@ -300,14 +308,15 @@
     {% endfor %}
 
     {% if prefix %}
-    <p class="muted" style="margin-top:.75rem">
-      Detected device prefix: <code>{{ prefix }}</code>
-    </p>
+    <details class="setup-entities-details" style="margin-top:.75rem">
+      <summary class="setup-entities-summary">Technical details</summary>
+      <p class="muted">Detected device prefix: <code>{{ prefix }}</code></p>
+    </details>
     {% endif %}
     {% endif %}
 
     <div class="setup-step-actions">
-      <a href="{{ ingress_path }}/setup" class="btn btn-ghost btn-sm">← Back</a>
+      <a href="{{ ingress_path }}/setup/new" class="btn btn-ghost btn-sm">← Back</a>
       {# 2.3 unit 0.9 — a verified sub-floor firmware cannot proceed. The POST
          handler re-checks this AND the flow-meter PPL assignment server-side,
          so this attribute is a courtesy, not the gate. #}
@@ -371,7 +380,8 @@
     {% endfor %}
 
     <div class="setup-step-actions">
-      <a href="{{ ingress_path }}/setup" class="btn btn-ghost btn-sm">← Back</a>
+      <a href="{{ ingress_path }}{% if device_id %}/setup/discover/{{ device_id | urlencode }}{% else %}/setup/new{% endif %}"
+         class="btn btn-ghost btn-sm">← Back</a>
       <button type="submit" class="btn btn-primary btn-sm">Continue →</button>
     </div>
   </form>
@@ -379,76 +389,58 @@
 {% endif %}
 
 {# ──────────────────────────────────────────────────────────────────── #}
-{# STEP 4 — Display units                                               #}
-{# ──────────────────────────────────────────────────────────────────── #}
-{% if step == 4 %}
-<section class="setup-card">
-  <h2>Display units</h2>
-  <p class="muted">
-    Choose how pressure and flow are shown throughout the app.
-    {% if ha_detected %}
-    These were auto-detected from your Home Assistant unit system — change
-    them here if you prefer something different.
-    {% endif %}
-  </p>
-
-  <form method="post" action="{{ ingress_path }}/setup/units">
-    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-
-    <div class="form-grid" style="align-items: end">
-      <div class="form-group">
-        <label for="flow_unit">
-          Flow rate &amp; volume
-          <span class="form-hint">flow readings and daily totals</span>
-        </label>
-        <select id="flow_unit" name="flow_unit">
-          {% for key in flow_options %}
-          <option value="{{ key }}"
-            {% if key == flow_key %}selected{% endif %}>
-            {{ flow_option_labels[key] }}
-          </option>
-          {% endfor %}
-        </select>
-      </div>
-
-      <div class="form-group">
-        <label for="pressure_unit">
-          Pressure
-          <span class="form-hint">pressure readings and leak tests</span>
-        </label>
-        <select id="pressure_unit" name="pressure_unit">
-          {% for key in pressure_options %}
-          <option value="{{ key }}"
-            {% if key == pressure_key %}selected{% endif %}>
-            {{ pressure_option_labels[key] }}
-          </option>
-          {% endfor %}
-        </select>
-      </div>
-    </div>
-
-    <p class="form-hint" style="margin-top:1rem">
-      You can change units at any time in Settings → Display Units.
-    </p>
-
-    <div class="control-row" style="margin-top:1.5rem">
-      <button type="submit" class="btn btn-primary">Continue →</button>
-    </div>
-  </form>
-</section>
-{% endif %}
-
-{# STEP 5 — Home details                                                #}
+{# STEP 5 — Your home: display units, home details, fixtures           #}
 {# ──────────────────────────────────────────────────────────────────── #}
 {% if step == 5 %}
 <section class="setup-card">
   <h2>Tell us about your home</h2>
   <p class="muted">
-    This helps the system suggest a calibration duration and set realistic
-    detection thresholds. You can update these later in Settings.
+    This sets how readings are shown and helps the system choose a learning
+    period and realistic detection thresholds. You can change all of it later
+    in Settings.
   </p>
 
-  <form method="post" action="{{ ingress_path }}/setup/home">
+  <form method="post" action="{{ ingress_path }}/setup/home" id="setup-home-form">
+
+    <fieldset class="form-fieldset">
+      <legend>Display units</legend>
+      <p class="form-hint" style="margin:0 0 .5rem">
+        {% if ha_detected %}
+        These match your Home Assistant unit system — change them if you
+        prefer something different.
+        {% else %}
+        Choose how flow and pressure are shown throughout the app.
+        {% endif %}
+      </p>
+      <div class="form-grid" style="align-items:end">
+        <div class="form-group">
+          <label for="flow_unit">
+            Flow rate &amp; volume
+            <span class="form-hint">flow readings and daily totals</span>
+          </label>
+          <select id="flow_unit" name="flow_unit">
+            {% for key in flow_options %}
+            <option value="{{ key }}" {% if key == flow_key %}selected{% endif %}>
+              {{ flow_option_labels[key] }}
+            </option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="pressure_unit">
+            Pressure
+            <span class="form-hint">pressure readings and leak tests</span>
+          </label>
+          <select id="pressure_unit" name="pressure_unit">
+            {% for key in pressure_options %}
+            <option value="{{ key }}" {% if key == pressure_key %}selected{% endif %}>
+              {{ pressure_option_labels[key] }}
+            </option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+    </fieldset>
 
     <fieldset class="form-fieldset">
       <legend>Bathrooms</legend>
@@ -570,10 +562,10 @@
           <label for="softener_circuit">Softener circuit</label>
           <select id="softener_circuit" name="softener_circuit">
             {% for c in circuits %}
-            <option value="{{ c }}"
-              {% if profile.softener_circuit == c
+            <option value="{{ c.circuit }}"
+              {% if profile.softener_circuit == c.circuit
                     or (not profile.softener_circuit and loop.first) %}selected{% endif %}>
-              {{ c }}
+              {{ c.display_name }}
             </option>
             {% endfor %}
           </select>
@@ -595,10 +587,80 @@
       </div>
     </fieldset>
 
-    <div class="control-row" style="margin-top:1.5rem">
-      <button type="submit" class="btn btn-primary">Finish setup →</button>
+    {#- An unticked box does not submit, so each row also sends `listed`.
+        The softener row is the "I have a water softener" box above. #}
+    <details class="setup-entities-details" style="margin-top:1.5rem">
+      <summary class="setup-entities-summary">Fixtures in this home (optional)</summary>
+      <p class="form-hint" style="margin:.5rem 0">
+        Untick anything this home doesn't have and the monitor won't name it.
+        The <em>optional</em> ones start off — tick one you have and it is
+        learned from the labels you give it.
+      </p>
+      {% for f in fixtures %}
+      <label class="import-check" style="margin:.35rem 0">
+        <input type="hidden" name="listed" value="{{ f.type }}">
+        <input type="checkbox" name="present" value="{{ f.type }}"
+               {% if f.present %}checked{% endif %}>
+        <span>{{ f.label }}</span>
+        {% if f.optional %}<span class="optional-tag">optional</span>{% endif %}
+      </label>
+      {% endfor %}
+    </details>
+
+    {% if circuits and kept_circuits | length == circuits | length %}
+    <p class="muted" style="margin-top:1.5rem">
+      Every circuit has already finished learning and keeps what it learned —
+      there is no new learning period.
+    </p>
+    {% else %}
+    <p style="margin-top:1.5rem">
+      The monitor will learn your home's normal water use for about
+      <strong><span id="setup-cal-days">{{ cal_days }}</span> days</strong>.
+      Leak protection works from the start; alerts for unusual use switch on
+      once it has learned.
+      {% if kept_circuits %}
+      <span class="muted">{{ kept_circuits | join(', ') }} already finished
+        learning and keep{% if kept_circuits | length == 1 %}s{% endif %} what
+        {% if kept_circuits | length == 1 %}it{% else %}they{% endif %} learned.</span>
+      {% endif %}
+    </p>
+    {% endif %}
+
+    <div class="setup-step-actions">
+      <a href="{{ ingress_path }}/setup/circuit-names" class="btn btn-ghost btn-sm">← Back</a>
+      <button type="submit" class="btn btn-primary btn-sm">Finish setup →</button>
     </div>
   </form>
+  <script>
+  // Live learning-period estimate: mirrors config.compute_suggested_calibration_days
+  // and the coerce_int bounds/defaults the POST applies.
+  (function () {
+    var f = document.getElementById('setup-home-form');
+    var out = document.getElementById('setup-cal-days');
+    if (!f || !out) return;
+    function num(name, lo, hi, d) {
+      var v = (f.elements[name].value || '').trim();
+      if (!/^[+-]?\d+$/.test(v)) return d;
+      v = parseInt(v, 10);
+      return (v < lo || v > hi) ? d : v;
+    }
+    function update() {
+      var est = num('bathrooms_full', 0, 20, 1) * 3.2
+              + num('bathrooms_half', 0, 20, 0) * 1.2
+              + num('floors', 1, 10, 1) * 0.5 + 2.0;
+      var occ = num('occupants', 1, 30, 2);
+      var supply = f.elements['supply_type'].value;
+      var days = est <= 14 ? 14 : (est <= 20 ? 21 : 28);
+      if (occ >= 6) days = Math.min(days + 7, 28);
+      else if (occ >= 4 && est > 14) days = Math.min(days + 3, 28);
+      if (supply === 'well' || supply === 'city_pump') days = Math.min(days + 7, 35);
+      out.textContent = Math.min(days, 35);
+    }
+    f.addEventListener('input', update);
+    f.addEventListener('change', update);
+    update();
+  })();
+  </script>
 </section>
 {% endif %}
 
@@ -608,6 +670,7 @@
 {% if step == 6 %}
 <section class="setup-card">
   <h2>✓ Setup complete</h2>
+  {% if any_learning %}
   <p>
     <strong>{{ device_name }}</strong> has been configured and
     anomaly detection training has started automatically.
@@ -630,6 +693,13 @@
       </p>
     </div>
   </div>
+  {% else %}
+  <p>
+    <strong>{{ device_name }}</strong> has been configured. Every circuit had
+    already finished learning and keeps what it learned, so anomaly detection
+    stays on — there is no new learning period.
+  </p>
+  {% endif %}
 
   <div class="circuit-summary">
     {% for c in circuits %}
@@ -639,7 +709,9 @@
         <span class="status-pill {% if c.configured %}status-ok{% else %}status-warn{% endif %}">
           {% if c.configured %}✓ ready{% else %}⚠ incomplete{% endif %}
         </span>
-        {% if c.training and c.training.state == 'calibrating' %}
+        {% if c.learning_kept %}
+        <span class="status-pill status-ok">✓ learning kept</span>
+        {% elif c.training and c.training.state == 'calibrating' %}
         <span class="status-pill status-training">
           🎓 Learning ·
           {% if c.training.days_remaining > 0 %}

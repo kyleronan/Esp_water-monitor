@@ -17,6 +17,7 @@ from ._helpers import (
 
 from ..auth import require_admin
 from ..circuit_compat import resolve_circuit
+from ..fixtures import ALERT_SEVERITY, ZONE_ONLY_ALERT_TYPES
 from ..config import (
     compute_suggested_calibration_days,
     DATA_DIR,
@@ -36,6 +37,7 @@ from ..database import (
     get_data_retention,
     get_home_profile,
     get_incomplete_reseed,
+    get_leak_test_schedule,
     get_pump_regime_nights,
     get_reconcile_state,
     get_sensitivity_config,
@@ -142,10 +144,13 @@ async def settings_page(request: Request):
     # key). That None reaches str.startswith in circuit_of / _enrich_entity and
     # 500s the whole Settings page.
     prefix = (device_cfg.get("esp_device_prefix") or "") if device_cfg else ""
+    import asyncio
+    pickers_task = asyncio.ensure_future(_ha_pickers(orch))
     try:
         device_entities = await orch.ha.get_device_configurable_entities(prefix)
     except Exception:
         device_entities = []
+    pickers = await pickers_task
 
     # Legacy entity_id suffixes per stable circuit ID.
     # Firmware entity_ids still end with _main / _irrigation / _irr even after
@@ -345,6 +350,7 @@ async def settings_page(request: Request):
                 "reconcile": get_reconcile_state(orch.db, cid),
                 "exclusion": get_active_exclusion_window(orch.db, cid),
                 "tier_status": load_tier_status(orch.db, cid),
+                "schedule": get_leak_test_schedule(orch.db, cid),
             }
         return out
 
@@ -356,7 +362,12 @@ async def settings_page(request: Request):
         _row = _pc[c]
         sens = _row["sens"]
         sdict = dict(sens) if sens else {}
-        alerts = _row["alerts"]
+        # Grouped by severity on the page; zone-only alerts hide on fixture lines.
+        alerts = [{**a,
+                   "severity": ALERT_SEVERITY.get(a.get("alert_type"), "system"),
+                   "hidden": (a.get("alert_type") in ZONE_ONLY_ALERT_TYPES
+                              and circuit_cfg.circuit_type != "zone")}
+                  for a in _row["alerts"]]
         training = _row["training"] or {
             "state": "idle", "events_collected": 0,
             "minimum_events": 0, "days_remaining": 0,
@@ -416,6 +427,7 @@ async def settings_page(request: Request):
             "detector_validation": _localize_validation(dv, _home_tz) if dv else None,
             "device_entities": entities_by_circuit.get(c, []),
             "active_exclusion": _row["exclusion"],
+            "schedule": dict(_row["schedule"]) if _row["schedule"] else {},
             # Sparkline size tiers fitted to this circuit (Dev Tools, read-only).
             "tier_status": ({**_row["tier_status"],
                              "checked_at": _fmt_local_ts(
@@ -426,7 +438,6 @@ async def settings_page(request: Request):
         })
 
     from ..fixtures import (CIRCUIT_TYPES, CIRCUIT_TYPE_LABELS, CIRCUIT_TYPE_HELP,
-                            ZONE_ONLY_ALERT_TYPES,
                             VALVE_TYPES, VALVE_TYPE_LABELS, VALVE_TYPE_HELP)
     # Phase 6b: derived pump-failure floor hint (one-tap apply). Shown only
     # for pump homes with nightly data; never auto-applied.
@@ -531,8 +542,15 @@ async def settings_page(request: Request):
         "dev_tools": DEV_TOOLS,
         "benchmark_status": benchmark_status,
         "overlap_repair": overlap_repair,
-        "fixture_checklist": (_fixture_checklist_rows(_profile, circuits)
-                              if DEV_TOOLS else []),
+        "fixture_checklist": _fixture_checklist_rows(_profile, circuits),
+        "pickers": pickers,
+        "notify_saved": _split_csv(_profile.get("mobile_notify_targets") or ""),
+        "presence_saved": _split_csv(_profile.get("ha_presence_entities") or ""),
+        # Blank fields mean "automatic for the entity kind"; show only custom values.
+        "presence_custom": (
+            (_profile.get("ha_away_state") or "not_home",
+             _profile.get("ha_home_state") or "home")
+            != _auto_presence_states(_split_csv(_profile.get("ha_presence_entities") or ""))),
         "pump_floor": pump_floor,
         "supply_regime": supply_regime_ctx,
         "profile": _profile,
@@ -552,7 +570,7 @@ async def settings_page(request: Request):
 
 
 def _fixture_checklist_rows(profile: dict, circuits: list) -> list:
-    """The Dev Tools fixture checklist, from the profile row already read for
+    """The Fixtures & Softener checklist, from the profile row already read for
     the page. Irrigation is listed only when a zone circuit exists; the water
     softener row mirrors ``has_water_softener`` and cannot be ticked here until
     its regeneration time is set (the softener card owns that)."""
@@ -570,7 +588,7 @@ def _fixture_checklist_rows(profile: dict, circuits: list) -> list:
         if (t == "water_softener" and not presence[t]
                 and parse_hhmm_to_minutes(profile.get("softener_regen_start")
                                           or "") is None):
-            reason = "set its regeneration time under Water softener first"
+            reason = "set its regeneration time above first"
         rows.append({"type": t, "label": FIXTURE_TYPE_LABELS[t],
                      "present": presence[t],
                      "optional": t in OPTIONAL_FIXTURE_TYPES,
@@ -986,61 +1004,58 @@ async def recalibrate(circuit: str, request: Request):
     return ingress_redirect(request, f"/settings#circuit-{circuit}")
 
 
+@router.post("/retrain/{circuit}")
 @router.post("/dev/retrain/{circuit}")
 async def dev_retrain(circuit: str, request: Request):
-    """DEV/testing only — instant rule-calibration re-fit + re-lock against the
-    CURRENT labels (no new learning period), reusing the shared activation
-    fit+freeze path (so the sanity gate still applies). Gated behind the
-    ``dev_tools`` add-on option. Plain form POST → redirects back to the Dev tab;
-    the reloaded page shows the updated 'Locked …' status. The per-type
-    fit/fallback is surfaced via the HA 'calibration locked' notification + log
-    (kept off the JS path so a stale app.js can't break the button)."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
+    """Instant rule-calibration re-fit + re-lock against the CURRENT labels
+    (no new learning period), reusing the shared activation fit+freeze path
+    (so the sanity gate still applies). Plain form POST → back to the
+    circuit's Learning tab; the reloaded page shows the updated 'Locked …'
+    status. The per-type fit/fallback is surfaced via the HA 'calibration
+    locked' notification + log (kept off the JS path so a stale app.js can't
+    break the button)."""
     circuit = resolve_circuit(circuit)
     orch = _orch(request)
     if orch.training_manager:
         await orch.training_manager.retrain(circuit)
-    return ingress_redirect(request, "/settings#sett-dev")
+    return ingress_redirect(request, f"/settings#circuit-{circuit}/learning")
 
 
+@router.post("/retrain-model/{circuit}")
 @router.post("/dev/retrain-model/{circuit}")
 async def dev_retrain_model(circuit: str, request: Request):
-    """DEV/testing only — run the learned-model retrain now instead of at the
+    """Run the learned-model retrain now instead of at the
     weekly pass (10:00 UTC, once per ISO week). Deliberately the same call the
     scheduler makes — same pool, referee and scoped invalidation — so the
     button cannot drift from the job; it forces a DECISION, not a swap: if the
     challenger is no better, the referee keeps the incumbent and the job
     message says so. Leaves the weekly schedule alone. Plain form POST →
     redirect (off the JS path, like ``dev_retrain``); outcome via the jobs table."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
     circuit = resolve_circuit(circuit)
     orch = _orch(request)
+    back = f"/settings#circuit-{circuit}/learning"
     if orch.learning is None:
-        return ingress_redirect(request, "/settings#sett-dev")
+        return ingress_redirect(request, back)
     try:
         # retrain_circuit owns the job record now, so the weekly pass surfaces
         # its verdict the same way this button does. Nothing to write here.
-        await orch.learning.retrain_circuit(circuit, "on-demand (Dev Tools)")
+        await orch.learning.retrain_circuit(circuit, "on-demand (Settings)")
     except Exception:                                       # noqa: BLE001
         # Already recorded as a failed job; a broken retrain must not cost the
         # page — the kNN ladder keeps serving either way.
         log.exception("[%s] on-demand retrain failed", circuit)
-    return ingress_redirect(request, "/settings#sett-dev")
+    return ingress_redirect(request, back)
 
 
+@router.post("/rollback-model/{circuit}")
 @router.post("/dev/rollback-model/{circuit}")
 async def dev_rollback_model(circuit: str, request: Request):
-    """DEV/testing only — put the PREVIOUS learned model back into service.
+    """Put the PREVIOUS learned model back into service.
 
     The counterpart of "Re-fit now": if a swap turns out badly, this restores
     the retained artifact, re-derives the verdicts the restored model would
     answer differently, and records the action in the decision ledger. Plain
-    form POST → redirect, outcome as a toast via the jobs table, like the
-    other dev buttons. Gated behind ``dev_tools``."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
+    form POST → redirect, outcome as a toast via the jobs table."""
     from .. import tinymodel as tm
     from ..learning_loop import rollback_serving_model
 
@@ -1063,7 +1078,7 @@ async def dev_rollback_model(circuit: str, request: Request):
         log.exception("[%s] model rollback failed", circuit)
         await run_db(finish_job, orch.db, job, "error",
                      f"{circuit}: rollback failed — {e}")
-    return ingress_redirect(request, "/settings#sett-dev")
+    return ingress_redirect(request, f"/settings#circuit-{circuit}/learning")
 
 
 @router.post("/dev/pin-referee-benchmark/{circuit}")
@@ -1110,19 +1125,17 @@ _OVERLAP_REBUILD_MAX_PER_PRESS = 10
 _OVERLAP_REBUILD_BACKOFF_S: tuple = (1.0, 2.0, 4.0)
 
 
+@router.post("/rebuild-overlaps/{circuit}")
 @router.post("/dev/rebuild-overlaps/{circuit}")
 async def dev_rebuild_overlaps(circuit: str, request: Request):
-    """DEV/testing only — rebuild duplicated spans from Home Assistant history.
+    """Rebuild duplicated spans from Home Assistant history (Water Use card).
 
     For every overlap group still counting water twice and still inside the
     recorder window, run the reprocess (probe-first: history must account for the
     water, and rows you labelled / classified / ignored are never deleted — they
     refuse the rebuild instead). Capped per press; a busy database is retried
     with the same backoff the label PATCH uses before the press stops. Older
-    groups are reported, not touched. Toast via the jobs table; gated behind
-    ``dev_tools``."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
+    groups are reported, not touched. Toast via the jobs table."""
     import asyncio
     from datetime import datetime as _dt
     from ..overlap_guard import summarize_overlap_groups
@@ -1174,7 +1187,7 @@ async def dev_rebuild_overlaps(circuit: str, request: Request):
         log.exception("[%s] duplicated-span rebuild failed", circuit)
         await run_db(finish_job, orch.db, job, "error",
                      f"{circuit}: rebuild failed — {e}")
-    return ingress_redirect(request, "/settings#sett-dev")
+    return ingress_redirect(request, "/fixtures")
 
 
 @router.post("/dev/import-referee-benchmark/{circuit}")
@@ -1250,9 +1263,10 @@ async def dev_validate_detectors(circuit: str, request: Request):
     return ingress_redirect(request, "/settings#sett-dev")
 
 
+@router.post("/fixture-checklist")
 @router.post("/dev/fixture-checklist")
 async def dev_fixture_checklist(request: Request):
-    """DEV/testing only — save which fixtures this home has. A type the home
+    """Save which fixtures this home has (Settings → Fixtures & Softener). A type the home
     unticks is never named by the auto tiers and leaves the label pickers
     until ticked again; the user's own labels are never touched.
 
@@ -1261,10 +1275,7 @@ async def dev_fixture_checklist(request: Request):
     created HERE (so the reloaded page's first poll sees it running and the
     outcome toasts) and the work runs in the background: the stamp already
     differs, so a full pass re-derives every unlabelled event, then the cluster
-    suggestions are redone the way the Water Use recompute does it. Gated
-    behind ``dev_tools``."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
+    suggestions are redone the way the Water Use recompute does it."""
     from ..database import (recompute_all_user_label_suggestions,
                             resuggest_all_clusters, run_isolated_write,
                             set_fixture_presence)
@@ -1279,7 +1290,7 @@ async def dev_fixture_checklist(request: Request):
     if res.get("note"):
         log.info("fixture checklist: %s", res["note"])
     if not res.get("changed"):
-        return ingress_redirect(request, "/settings#sett-dev")
+        return ingress_redirect(request, "/settings#fixtures")
     log.info("fixture checklist changed (%s) — re-deriving verdicts",
              ", ".join(sorted(res["changed"])))
     circuits = [c.circuit for c in orch._cfg.circuits]
@@ -1319,18 +1330,17 @@ async def dev_fixture_checklist(request: Request):
                                  f"{c}: {_late}")
 
     spawn(_run(), name="fixture_checklist")
-    return ingress_redirect(request, "/settings#sett-dev")
+    return ingress_redirect(request, "/settings#fixtures")
 
 
+@router.post("/reimport-range/{circuit}")
 @router.post("/dev/reimport-range/{circuit}")
 async def dev_reimport_range(circuit: str, request: Request):
-    """DEV/testing only — delete this circuit's purely-machine-derived events in a
+    """Delete this circuit's purely-machine-derived events in a
     LOCAL date range and rebuild them from HA flow history. The bulk counterpart to
     the per-event Reprocess on the History modal (both share ``reprocess_window``);
     fixes a garbled/unclosed event that absorbed a whole day. User-labelled /
-    classified / ignored events are preserved. Gated behind ``dev_tools``."""
-    if not DEV_TOOLS:
-        return dev_tools_disabled()
+    classified / ignored events are preserved."""
     from datetime import datetime, timezone
     from ..reprocess import reprocess_window
     circuit = resolve_circuit(circuit)
@@ -1535,13 +1545,26 @@ async def retention_update(request: Request):
         hourly_volume_retain_years=coerce_int(
             form.get("hourly_volume_retain_years"), lo=1, hi=10, default=2),
         enabled=1 if form.get("enabled") == "1" else 0,
+    )
+    return ingress_redirect(request, "/settings#retention")
+
+
+@router.post("/auto-backup/update")
+async def auto_backup_update(request: Request):
+    """The weekly auto-backup card on the Backup page (its own form, so saving
+    it can't touch the pruning settings and vice versa)."""
+    orch = _orch(request)
+    form = await request.form()
+    await run_db(
+        update_data_retention,
+        orch.db,
         auto_backup_enabled=1 if form.get("auto_backup_enabled") == "1" else 0,
-        auto_backup_path=form.get("auto_backup_path",
-                                   "/share/water_monitor_backups").strip(),
+        auto_backup_path=(form.get("auto_backup_path")
+                          or "/share/water_monitor_backups").strip(),
         auto_backup_day_of_week=coerce_int(
             form.get("auto_backup_day_of_week"), lo=0, hi=6, default=0),
     )
-    return ingress_redirect(request, "/settings#retention")
+    return ingress_redirect(request, "/backup#auto-backup")
 
 
 @router.post("/retention/prune-now")
@@ -1591,7 +1614,7 @@ async def setup_unlock(request: Request):
     # reads device_config.setup_complete; home_profile mirrors it for the UI.
     await run_db(update_home_profile, orch.db, setup_complete=0)
     await run_db(unmark_setup_complete, orch.db)
-    log.warning("Setup wizard unlocked via Settings → Advanced — /setup/* mutators are open until the wizard completes again")
+    log.warning("Setup wizard unlocked via Settings → Re-run Setup — /setup/* mutators are open until the wizard completes again")
     return ingress_redirect(request, "/setup")
 
 
@@ -1610,11 +1633,55 @@ async def away_mode_toggle(request: Request):
 
 # ── Mobile notify targets ──────────────────────────────────────────────────
 
+# Away/home values by entity kind, used when every picked entity is one kind.
+_PRESENCE_STATES = {"person": ("not_home", "home"),
+                    "device_tracker": ("not_home", "home"),
+                    "input_boolean": ("on", "off"),
+                    "alarm_control_panel": ("armed_away", "disarmed")}
+
+
+async def _ha_pickers(orch) -> dict:
+    """Notify services + presence entities from HA for the pickers.
+    Best-effort and time-boxed: an empty list falls back to typing."""
+    import asyncio
+    out = {"notify": [], "presence": []}
+    if not getattr(orch, "ha", None):
+        return out
+    try:
+        notify, states = await asyncio.wait_for(asyncio.gather(
+            orch.ha.get_notify_services(), orch.ha.get_all_states()), timeout=4)
+    except Exception as e:                                  # noqa: BLE001
+        log.info("settings pickers unavailable (%s) — showing text fields", e)
+        return out
+    out["notify"] = [n for n in notify if n not in ("notify", "persistent_notification")]
+    out["presence"] = sorted(
+        ({"entity_id": s["entity_id"],
+          "name": (s.get("attributes") or {}).get("friendly_name") or s["entity_id"]}
+         for s in states
+         if s.get("entity_id", "").split(".")[0] in ("person", "alarm_control_panel")),
+        key=lambda e: e["entity_id"])
+    return out
+
+
+def _split_csv(v: str) -> list:
+    return [p.strip() for p in (v or "").split(",") if p.strip()]
+
+
+def _auto_presence_states(entities: list) -> tuple:
+    """Away/home values implied by the picked entities' kind."""
+    kinds = {e.split(".")[0] for e in entities}
+    if len(kinds) == 1:
+        return _PRESENCE_STATES.get(kinds.pop(), ("not_home", "home"))
+    return ("not_home", "home")
+
+
 @router.post("/mobile-notify/update")
 async def mobile_notify_update(request: Request):
     orch = _orch(request)
     form = await request.form()
-    targets = form.get("mobile_notify_targets", "").strip()
+    # Ticked phones + anything typed, de-duplicated in order.
+    picked = form.getlist("notify_target") + _split_csv(form.get("mobile_notify_targets", ""))
+    targets = ", ".join(dict.fromkeys(picked))
     # Write + commit in ONE DB-thread callable.
 
     def _save():
@@ -1634,9 +1701,15 @@ async def mobile_notify_update(request: Request):
 async def presence_update(request: Request):
     orch = _orch(request)
     form = await request.form()
-    entities = form.get("ha_presence_entities", "").strip()
-    away_state = form.get("ha_away_state", "not_home").strip()
-    home_state = form.get("ha_home_state", "home").strip()
+    picked = form.getlist("presence_entity") + _split_csv(form.get("ha_presence_entities", ""))
+    picked = list(dict.fromkeys(picked))
+    entities = ", ".join(picked)
+    away_state = form.get("ha_away_state", "").strip()
+    home_state = form.get("ha_home_state", "").strip()
+    # Blank values follow the entity kind when every pick is the same kind.
+    default_away, default_home = _auto_presence_states(picked)
+    away_state = away_state or default_away
+    home_state = home_state or default_home
     # Write + commit in ONE DB-thread callable.
 
     def _save():
@@ -1732,7 +1805,7 @@ async def water_softener_update(request: Request):
     follows_dst = form.get("softener_clock_follows_dst") == "1"
     if enabled and parse_hhmm_to_minutes(start) is None:
         return ingress_redirect(
-            request, "/settings?msg=softener_time_required#water-softener")
+            request, "/settings?msg=softener_time_required#fixtures")
     prev = await run_db(get_home_profile, orch.db)
     await run_db(
         update_home_profile,
@@ -1744,7 +1817,7 @@ async def water_softener_update(request: Request):
             softener_offset_to_store(prev, start, follows_dst, get_home_timezone())
             if enabled else None),
     )
-    return ingress_redirect(request, "/settings#water-softener")
+    return ingress_redirect(request, "/settings#fixtures")
 
 
 # ── Circuit display name rename ────────────────────────────────────────────
@@ -1964,6 +2037,28 @@ async def circuit_valve_type_update(circuit: str, request: Request):
 
 # ── Plumbing-event exclusion windows ───────────────────────────────────────
 
+@router.post("/plumbing-work")
+async def plumbing_work(request: Request):
+    """The Dashboard's "Plumbing work" mode: start / extend / end an exclusion
+    window on every circuit at once (action = start | extend | end)."""
+    orch = _orch(request)
+    form = await request.form()
+    action = form.get("action", "start")
+    circuits = [c.circuit for c in orch._cfg.circuits]
+
+    def _apply():
+        for c in circuits:
+            if action == "end":
+                cancel_exclusion_window(orch.db, c)
+            elif action == "extend":
+                extend_exclusion_window(orch.db, c, 15)
+            elif get_active_exclusion_window(orch.db, c) is None:
+                create_exclusion_window(orch.db, c, 15, "plumbing work")
+    await run_db(_apply)
+    log.info("plumbing work mode: %s (%s)", action, ", ".join(circuits))
+    return ingress_redirect(request, "/")
+
+
 @router.post("/circuit/{circuit}/exclusion_window")
 async def start_exclusion_window(request: Request, circuit: str):
     """Open an exclusion window so events during a plumbing flush are not
@@ -1977,7 +2072,7 @@ async def start_exclusion_window(request: Request, circuit: str):
     reason  = (form.get("reason") or "plumbing").strip() or "plumbing"
     await run_db(create_exclusion_window, _orch(request).db, circuit, minutes, reason)
     log.info("[%s] exclusion window started — %d min (%s)", circuit, minutes, reason)
-    return ingress_redirect(request, "/settings#maintenance")
+    return ingress_redirect(request, "/")
 
 
 @router.post("/circuit/{circuit}/exclusion_window/cancel")
@@ -1986,7 +2081,7 @@ async def cancel_exclusion_window_endpoint(request: Request, circuit: str):
     circuit = resolve_circuit(circuit)
     await run_db(cancel_exclusion_window, _orch(request).db, circuit)
     log.info("[%s] exclusion window cancelled", circuit)
-    return ingress_redirect(request, "/settings#maintenance")
+    return ingress_redirect(request, "/")
 
 
 @router.post("/circuit/{circuit}/exclusion_window/extend")
@@ -1995,7 +2090,7 @@ async def extend_exclusion_window_endpoint(request: Request, circuit: str):
     circuit = resolve_circuit(circuit)
     await run_db(extend_exclusion_window, _orch(request).db, circuit, extra_minutes=15)
     log.info("[%s] exclusion window extended +15 min", circuit)
-    return ingress_redirect(request, "/settings#maintenance")
+    return ingress_redirect(request, "/")
 
 
 @router.get("/units/detect")

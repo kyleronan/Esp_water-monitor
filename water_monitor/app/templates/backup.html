@@ -13,17 +13,52 @@
     {%- if db_live_size != db_size %} · {{ db_live_size }} in use{% endif %}</span>
 </div>
 
-{# ── Last automatic backup status ────────────────────────────────── #}
-<p class="bk-last-backup">
-  {% if retention.last_auto_backup_at %}
-  Last automatic backup:
-  <strong>
-    <time datetime="{{ retention.last_auto_backup_at }}">{{ retention.last_auto_backup_at[:16] }} UTC</time>
-  </strong>
-  {% else %}
-  No automatic backup recorded.
-  {% endif %}
-</p>
+{# ── Automatic weekly backup (moved here from Settings → Data Retention) ── #}
+<details class="sett-card sett-fold" id="auto-backup" style="margin-bottom:1rem">
+  <summary>Automatic weekly backup <span class="muted">—
+    {%- if retention.auto_backup_enabled %} on, {{ ['Mondays','Tuesdays','Wednesdays','Thursdays','Fridays','Saturdays','Sundays'][(retention.auto_backup_day_of_week or 0)|int] }}
+    {%- else %} off{% endif %}
+    {%- if retention.last_auto_backup_at %} · last {{ retention.last_auto_backup_at[:16] }} UTC
+    {%- else %} · none recorded yet{% endif %}</span></summary>
+  <form method="post" action="{{ ingress_path }}/settings/auto-backup/update">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <p class="sett-card-desc">
+      Writes a Quick Restore JSON to the filesystem on a weekly schedule.
+      Keeps the 4 most recent files. Requires SSH or Samba access to <code>/share/</code>.
+    </p>
+
+    <div style="display:flex;align-items:center;gap:.5rem;margin-bottom:.75rem">
+      <label class="toggle">
+        <input type="checkbox" name="auto_backup_enabled" value="1"
+               {% if retention.auto_backup_enabled %}checked{% endif %}>
+        <span class="toggle-slider"></span>
+      </label>
+      <span style="font-size:13px">Enable weekly auto-backup</span>
+    </div>
+
+    <div class="sett-form-grid" style="margin-bottom:.75rem">
+      <div class="sett-form-group">
+        <label for="auto_backup_path">Backup directory</label>
+        <input type="text" id="auto_backup_path" name="auto_backup_path"
+               value="{{ retention.auto_backup_path or '/share/water_monitor_backups' }}"
+               placeholder="/share/water_monitor_backups">
+      </div>
+      <div class="sett-form-group">
+        <label for="auto_backup_day_of_week">Run on</label>
+        <select id="auto_backup_day_of_week" name="auto_backup_day_of_week">
+          {% for i, day in [(0,'Monday'),(1,'Tuesday'),(2,'Wednesday'),
+                            (3,'Thursday'),(4,'Friday'),(5,'Saturday'),(6,'Sunday')] %}
+          <option value="{{ i }}"
+            {% if (retention.auto_backup_day_of_week or 0)|int == i %}selected{% endif %}>
+            {{ day }}
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-sm">Save backup settings</button>
+  </form>
+</details>
 
 {# ── Tier 1: Quick Restore ───────────────────────────────────────── #}
 <div class="bk-tier bk-tier-accent">

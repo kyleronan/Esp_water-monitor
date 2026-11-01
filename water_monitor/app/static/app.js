@@ -82,19 +82,19 @@ function toast(message, type = 'info') {
   if (type === 'success' || type === 'info') setTimeout(dismiss, 4000);
 }
 
-// dev.26 — reprocess a date range from HA history (bulk counterpart to the
-// per-event Reprocess on the History modal). Gated server-side by dev_tools.
+// Reprocess a date range from HA history (History page; bulk counterpart to
+// the per-event Reprocess on the History modal).
 async function devReimportRange(circuit) {
   const startEl = document.getElementById(`repro-start-${circuit}`);
   const endEl   = document.getElementById(`repro-end-${circuit}`);
   const range_start = startEl && startEl.value;
   const range_end   = endEl && endEl.value;
   if (!range_start || !range_end) { toast('Pick a start and end date', 'error'); return; }
-  if (!confirm(`Dev: delete "${circuit}" auto events from ${range_start} to `
+  if (!confirm(`Delete "${circuit}" auto events from ${range_start} to `
                + `${range_end} and rebuild them from HA history? `
                + `Your labelled events are kept.`)) return;
   toast(`Reprocessing ${circuit} ${range_start}…${range_end}`, 'info');
-  const { ok, data } = await post(`/settings/dev/reimport-range/${circuit}`,
+  const { ok, data } = await post(`/settings/reimport-range/${circuit}`,
                                   { range_start, range_end });
   if (!ok) { toast((data && data.error) || 'Reprocess failed', 'error'); return; }
   toast(`Deleted ${data.deleted}, re-imported ${data.imported}`

@@ -472,6 +472,8 @@ async def leaktest_schedule(circuit: str, request: Request):
         notify_on_pass=form.get("notify_on_pass") == "on",
         notify_on_fail=form.get("notify_on_fail") == "on",
     )
+    if form.get("next") == "settings":
+        return ingress_redirect(request, f"/settings#circuit-{circuit}/alerts")
     return ingress_redirect(request, "/device")
 
 

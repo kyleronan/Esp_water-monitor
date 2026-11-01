@@ -183,6 +183,17 @@ ZONE_ONLY_ALERT_TYPES: frozenset = frozenset({
     "zone_duration_overrun",
 })
 
+# How the settings page groups alert toggles. Unlisted types read as "system".
+ALERT_SEVERITY: Dict[str, str] = {
+    "pressure_drop": "critical", "high_flow": "critical", "leak_test": "critical",
+    "trickle": "warning", "pump_leak": "warning", "flow_anomaly": "warning",
+    "pre_solenoid_leak": "warning", "solenoid_weeping": "warning",
+    "zone_flow_deviation_high": "warning", "zone_flow_deviation_low": "warning",
+    "zone_duration_overrun": "warning",
+    "pump_low_pressure": "system", "low_pressure_supply": "system",
+    "schedule_deviation": "system",
+}
+
 # Fixture types appropriate for a zone (irrigation) circuit. A hose off the
 # irrigation line is the one opt-in type that belongs here; pool_fill folds
 # into "other".

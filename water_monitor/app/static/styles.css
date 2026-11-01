@@ -567,6 +567,8 @@ a.dash-next-chip:hover { text-decoration: underline; }
   color: var(--amber-text);
 }
 .dash-away-toggle-icon { font-size: 14px; line-height: 1; }
+.dash-mode-switch { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.dash-away-toggle.is-on { border-color: var(--accent); color: var(--accent); }
 
 /* Away mode banner — full-width amber callout when away active ──── */
 .dash-away-banner {
@@ -2003,7 +2005,7 @@ details[open] .evt-modal-summary::before { content: '▼ '; }
 }
 .sett-toggle-row:last-child { border-bottom: none; }
 .sett-toggle-label { font-size: 13px; font-weight: 500; color: var(--text); }
-.sett-toggle-desc  { font-size: 11px; color: var(--text-3); margin-top: 1px; }
+.sett-toggle-desc  { display: block; font-size: 11px; color: var(--text-3); margin-top: 1px; }
 
 /* ── Away mode status row ────────────────────────────────────────── */
 .sett-away-status-row {
@@ -2299,33 +2301,12 @@ details[open] .evt-modal-summary::before { content: '▼ '; }
 .dash-status-learning { color: var(--accent-text);       }
 .dash-status-normal   { color: var(--green-text);        }
 
-/* ── Settings Basic/Advanced mode ─────────────────────────────── */
-.sett-layout[data-sett-mode="basic"] .sett-nav-adv     { display: none !important; }
-.sett-layout[data-sett-mode="basic"] .sett-adv-section { display: none !important; }
-.sett-layout[data-sett-mode="basic"] .sett-adv-card    { display: none !important; }
-
-.sett-mode-divider {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+/* ── Settings folded cards (rare controls, current value in the summary) ── */
+details.sett-fold > summary {
+  font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 0;
 }
-.sett-mode-btn {
-  width: 100%;
-  padding: 7px 12px;
-  font-size: 12px;
-  font-weight: 500;
-  font-family: var(--font);
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-3);
-  cursor: pointer;
-  text-align: left;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.sett-mode-btn:hover { background: var(--surface-2); color: var(--text); }
+details.sett-fold > summary .muted { font-weight: 400; font-size: 12.5px; }
+details.sett-fold[open] > summary { margin-bottom: .6rem; }
 
 /* ── Settings circuit sub-tabs ────────────────────────────────── */
 .sett-subtab-strip {
@@ -2451,5 +2432,3 @@ details[open] .evt-modal-summary::before { content: '▼ '; }
 /* Row-level nudge that an event has embedded fixtures (details in the modal). */
 .hist-contains-hint { font-size: .72rem; white-space: nowrap; margin-left: .3rem; }
 
-/* Hint shown only in basic mode, where the installer cards are hidden. */
-.sett-layout[data-sett-mode="advanced"] .sett-adv-hint { display: none; }

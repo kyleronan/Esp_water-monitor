@@ -5,11 +5,24 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev67 — dev7/dev8 landed without a version bump; per-build detail is in
+dev1–dev69 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
+- **Simpler Settings** — no more ⚙ Show Advanced switch. Settings are grouped
+  as Your home / Water circuits / Device / Preferences / System, and each
+  circuit has Basics, Alerts & Shut-off, Learning and Hardware tabs; rarely
+  used cards fold closed and show their current value. The fixture checklist,
+  re-train / re-fit, duplicated-span rebuild (Water Use) and Reprocess range
+  (History) no longer need the `dev_tools` option. The leak-test schedule moves
+  to Settings, automatic backup to the Backup page, and phones and people are
+  picked from Home Assistant instead of typed.
+- **Home / Away / Plumbing work on the Dashboard** — Plumbing work keeps 15
+  minutes of flushing out of fixture training on every circuit.
+- **Shorter setup wizard** — units are on the Your home step, Back goes to the
+  previous step, the progress bar matches the screens, the fixture checklist
+  and learning-period length are shown before you finish.
 - **Softener timers that ignore daylight saving** — Settings → Water Softener
   asks whether the softener's clock changes for daylight saving. If it doesn't,
   the regeneration window moves an hour on the house clock with the season, so
@@ -502,6 +515,10 @@ makes the add-on survive that.
 
 ### Bug Fixes
 
+- **Re-running setup no longer wipes your fixtures** — re-confirming the same
+  ESP device keeps fixture groups and learning (a different device still
+  starts over), and the device-check page can no longer be opened once setup
+  is locked; just loading it used to delete every fixture.
 - The debug log notes a held-back pressure start once per episode, not about
   ten times a second for up to a minute after every draw.
 - **Labelling no longer stalls the background re-check** — each label sent

@@ -235,8 +235,8 @@
     app skips it{% else %} the app could not use its file (the add-on log says
     why){% endif %} and the k-NN and fingerprint tiers answer instead. The next
     re-fit that trains a model replaces it
-    {%- if dev_tools and is_admin %}; <strong>Re-fit now</strong> under Settings →
-    Dev Tools does that today{% endif %}.
+    {%- if is_admin %}; <strong>Re-fit now</strong> on the circuit's Learning tab
+    in Settings does that today{% endif %}.
     {%- endif %}
     {%- if l.coverage_warning %}
     The newest fit answers noticeably fewer events on its own than the previous one did.
@@ -297,8 +297,7 @@
 {% endif %}
 
 {# ── Overlapping events that both still count their water, only the spans the
-     rebuild can still reach (older ones are listed under Dev Tools). Visibility
-     only — no volume policy is changed from here. ───────────────────────── #}
+     rebuild can still reach. The button rebuilds up to 10 spans per press. ── #}
 {% if health and health.overlaps %}
 {% for cid, o in health.overlaps.items() %}
 <div class="fx-msg fx-msg-warn" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
@@ -306,8 +305,12 @@
     {{ o.groups }} span{{ '' if o.groups == 1 else 's' }} hold{{ 's' if o.groups == 1 else '' }}
     overlapping events that both still count their water, about {{ o.litres }} L in
     your totals, and can still be rebuilt from Home Assistant's history.</span>
-  {% if dev_tools and is_admin %}
-  <a class="btn btn-ghost btn-sm" href="{{ ingress_path }}/settings#sett-dev">Rebuild duplicated spans in Dev Tools</a>
+  {% if is_admin %}
+  <form method="post" action="{{ ingress_path }}/settings/rebuild-overlaps/{{ cid }}" style="margin:0"
+        onsubmit="return confirm('Rebuild up to 10 duplicated spans on {{ o.circuit_name }} from Home Assistant history? Your own labels are never removed.');">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-secondary btn-sm">Rebuild duplicated spans</button>
+  </form>
   {% endif %}
 </div>
 {% endfor %}
@@ -388,8 +391,8 @@
   <span>⏱ <strong>Exclusion active on {{ circ.display_name }}</strong> —
     {{ circ.active_exclusion.minutes_remaining }} min remaining.
     Events during this window are excluded from fixture training.</span>
-  <a href="{{ ingress_path }}/settings#maintenance" class="btn btn-ghost btn-sm">
-    Manage in Settings
+  <a href="{{ ingress_path }}/" class="btn btn-ghost btn-sm">
+    Manage on the Dashboard
   </a>
 </div>
 {% endif %}

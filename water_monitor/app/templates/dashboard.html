@@ -148,25 +148,49 @@
     {% endif %}
   </div>
   {% if is_admin %}
-  <form method="post" action="{{ ingress_path }}/settings/away-mode/toggle"
-        class="dash-away-toggle-form">
-    <input type="hidden" name="enabled" value="{% if away_mode %}0{% else %}1{% endif %}">
-    <button type="submit"
-            class="dash-away-toggle {% if away_mode %}is-away{% endif %}">
-      <span class="dash-away-toggle-icon">{% if away_mode %}🏖{% else %}🏠{% endif %}</span>
-      <span>
-        {% if away_mode %}Away — tap to return home{% else %}Home{% endif %}
-      </span>
-    </button>
-  </form>
+  {#- Mode switch: Home / Away / Plumbing work. Away pauses learning;
+      Plumbing work keeps 15 minutes of flushing out of fixture training. #}
+  <div class="dash-mode-switch" role="group" aria-label="Mode">
+    {% set mode = 'plumbing' if plumbing_min else ('away' if away_mode else 'home') %}
+    {#- Home ends plumbing work first if it is on, otherwise leaves Away. #}
+    <form method="post" class="dash-away-toggle-form"
+          action="{{ ingress_path }}/settings/{{ 'plumbing-work' if plumbing_min else 'away-mode/toggle' }}">
+      <input type="hidden" name="{{ 'action' if plumbing_min else 'enabled' }}" value="{{ 'end' if plumbing_min else '0' }}">
+      <button type="submit" class="dash-away-toggle {% if mode == 'home' %}is-on{% endif %}"
+              {% if mode == 'home' %}aria-pressed="true"{% endif %}
+              title="Normal monitoring">
+        <span class="dash-away-toggle-icon">🏠</span><span>Home</span></button>
+    </form>
+    <form method="post" action="{{ ingress_path }}/settings/away-mode/toggle" class="dash-away-toggle-form">
+      <input type="hidden" name="enabled" value="{{ '0' if away_mode else '1' }}">
+      <button type="submit" class="dash-away-toggle {% if away_mode %}is-away{% endif %}"
+              {% if away_mode %}aria-pressed="true"{% endif %}
+              title="Pauses learning while the house is empty. Leak tests and valve control carry on.">
+        <span class="dash-away-toggle-icon">🏖</span><span>Away</span></button>
+    </form>
+    <form method="post" action="{{ ingress_path }}/settings/plumbing-work" class="dash-away-toggle-form">
+      <input type="hidden" name="action" value="{{ 'extend' if plumbing_min else 'start' }}">
+      <button type="submit" class="dash-away-toggle {% if plumbing_min %}is-away{% endif %}"
+              {% if plumbing_min %}aria-pressed="true"{% endif %}
+              title="For 15 minutes, water use is left out of fixture training while you flush air or sediment after repairs. Volume tracking continues.">
+        <span class="dash-away-toggle-icon">🔧</span>
+        <span>{% if plumbing_min %}Plumbing work · {{ plumbing_min }} min (+15){% else %}Plumbing work{% endif %}</span></button>
+    </form>
+    {% if plumbing_min %}
+    <form method="post" action="{{ ingress_path }}/settings/plumbing-work" class="dash-away-toggle-form">
+      <input type="hidden" name="action" value="end">
+      <button type="submit" class="btn btn-ghost btn-sm">End</button>
+    </form>
+    {% endif %}
+  </div>
   {% else %}
-  {# Read-only state for non-admins (toggling away mode is an admin action).
+  {# Read-only state for non-admins (changing mode is an admin action).
      dash-away-static strips the button affordance — same info, visibly not a
      control, so it doesn't invite a dead click. #}
-  <span class="dash-away-toggle dash-away-static {% if away_mode %}is-away{% endif %}"
-        title="Away mode is set by an admin">
-    <span class="dash-away-toggle-icon">{% if away_mode %}🏖{% else %}🏠{% endif %}</span>
-    <span>{% if away_mode %}Away{% else %}Home{% endif %}</span>
+  <span class="dash-away-toggle dash-away-static {% if away_mode or plumbing_min %}is-away{% endif %}"
+        title="The mode is set by an admin">
+    <span class="dash-away-toggle-icon">{% if plumbing_min %}🔧{% elif away_mode %}🏖{% else %}🏠{% endif %}</span>
+    <span>{% if plumbing_min %}Plumbing work{% elif away_mode %}Away{% else %}Home{% endif %}</span>
   </span>
   {% endif %}
 </div>
