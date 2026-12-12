@@ -100,7 +100,7 @@
     {# The schedule itself lives in Settings → the circuit → Alerts & Shut-off. #}
     <p class="muted" style="margin-top:.6rem;font-size:.85rem">
       {%- if c.schedule.enabled %}Scheduled {{ c.schedule.frequency or 'monthly' }}
-        {%- if c.schedule.auto_learn_hour != False %} at the quietest hour{% else %} at {{ '%02d'|format(c.schedule.run_hour or 2) }}:{{ '%02d'|format(c.schedule.run_minute or 0) }}{% endif %}.
+        {%- if c.schedule.auto_learn_hour != False %} at the quietest hour{% else %} at {{ '%02d'|format(c.schedule.run_hour if c.schedule.run_hour is number else 2) }}:{{ '%02d'|format(c.schedule.run_minute or 0) }}{% endif %}.
       {%- else %}No automatic test scheduled.{% endif %}
       <a href="{{ ingress_path }}/settings#circuit-{{ c.circuit }}/alerts">Change the schedule in Settings →</a>
     </p>

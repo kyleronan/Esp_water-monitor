@@ -36,8 +36,8 @@ _BASELINE_VERSION: int = 20260801
 # reorder a shipped number: 20260819 shipped in September under August's prefix
 # and STAYS that way — renumbering it would make the live databases it stamped
 # fail the _UPGRADEABLE_VERSIONS check below and be told to delete themselves.
-# THE NEXT MIGRATION IS 20260908.
-_CURRENT_VERSION: int = 20260910
+# THE NEXT MIGRATION IS 20260913.
+_CURRENT_VERSION: int = 20260912
 
 # Roles removed when the firmware switched waveform delivery from 5 chunked
 # text sensors to a single HA event (firmware 3.8.0). Old DBs may still carry
@@ -592,7 +592,7 @@ _LEAK_TEST_MEASUREMENT_COLUMNS: tuple = (
     ("threshold_psi",         "REAL"),     # leak_pressure_threshold at test time
     ("est_leak_ml_min",       "REAL"),     # decay rate x per-circuit compliance
     ("post_restore_volume_l", "REAL"),     # reopen slug
-    ("draw_verdict",          "TEXT"),     # demand | clean | unavailable
+    ("draw_verdict",          "TEXT"),     # demand | held_then_drop | clean | unavailable
 )
 
 
@@ -1973,6 +1973,47 @@ def _apply_softener_clock_offset(conn: sqlite3.Connection) -> None:
     log.info("Migration 20260910: softener clock column ready")
 
 
+def _apply_softener_cycle_override(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260911 — an optional gallons-per-regen figure that
+    replaces the softener forecast's learned cycle size (see schema.sql).
+    NULL keeps the learned value. Additive and idempotent."""
+    _add_columns(conn, "home_profile",
+                 (("softener_gallons_per_regen", "REAL"),),
+                 if_table_exists=True)
+    conn.commit()
+    log.info("Migration 20260911: softener cycle override column ready")
+
+
+def _apply_held_then_drop_verdicts(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260912 — re-read stored leak-test failures whose
+    pressure held flat and then fell at once as water use, the verdict new
+    tests get (leak_test_scheduler.held_then_dropped). Only ``draw_verdict``
+    changes; the firmware's result stays. Idempotent."""
+    if not (_has_table(conn, "leak_test_history")
+            and _has_column(conn, "leak_test_history", "monitor_samples_json")
+            and _has_column(conn, "leak_test_history", "draw_verdict")):
+        return
+    from .leak_test_scheduler import DRAW_HELD_THEN_DROP, held_then_dropped
+    marked = 0
+    for rid, base, thr, raw in conn.execute(
+            "SELECT id, baseline_psi, threshold_psi, monitor_samples_json "
+            "FROM leak_test_history WHERE result LIKE 'Failed%' "
+            "  AND monitor_samples_json IS NOT NULL "
+            "  AND COALESCE(draw_verdict, '') <> 'demand'").fetchall():
+        try:
+            samples = [(datetime.fromisoformat(t), float(p))
+                       for t, p in json.loads(raw)]
+        except (TypeError, ValueError):
+            continue
+        if held_then_dropped(base, thr, samples):
+            conn.execute("UPDATE leak_test_history SET draw_verdict = ? "
+                         "WHERE id = ?", (DRAW_HELD_THEN_DROP, rid))
+            marked += 1
+    conn.commit()
+    log.info("Migration 20260912: %d leak-test failure(s) re-read as water use",
+             marked)
+
+
 # Ordered forward-migration chain, (introduced_in_version, apply_fn): a DB
 # stamped at V already HAS every step with introduced <= V and needs exactly
 # the steps with introduced > V, in this order. Every apply fn is idempotent,
@@ -2008,6 +2049,8 @@ _MIGRATIONS: tuple = (
     (20260908, _apply_fall_rate),
     (20260909, _apply_steady_flow),
     (20260910, _apply_softener_clock_offset),
+    (20260911, _apply_softener_cycle_override),
+    (20260912, _apply_held_then_drop_verdicts),
 )
 
 # Versions a DB may legitimately be stamped with and still be upgradeable.

@@ -1276,6 +1276,8 @@ class Orchestrator:
                 self._supervise("waveform_purger",     self._run_waveform_purger),
                 self._supervise("sparkline_tier_refit",
                                 self._run_sparkline_tier_refit),
+                self._supervise("softener_forecast",
+                                self._run_softener_forecast),
                 self._supervise("volume_baseline_rollover",
                                 self._run_volume_baseline_rollover),
                 self._supervise("role_sync",           self._run_role_sync),
@@ -2195,6 +2197,32 @@ class Orchestrator:
                     log.warning("[%s] sparkline tier refit failed (non-fatal): %s",
                                 c.circuit, e)
             if await self._sleep_or_stop(24 * 3600):
+                return
+
+    def _softener_states_sync(self) -> Optional[dict]:
+        """The softener sensors to publish, or None when the home has no
+        softener (nothing is published then)."""
+        from .event_rules import home_timezone_or_utc
+        from .softener_forecast import compute_forecast, to_ha_states
+        prof = get_home_profile(self._db)
+        if prof is None or not prof["has_water_softener"]:
+            return None
+        return to_ha_states(compute_forecast(
+            self._db, prof, datetime.now(timezone.utc), home_timezone_or_utc()))
+
+    async def _run_softener_forecast(self) -> None:
+        """Every 10 minutes: publish the softener's gallons-until-regen and
+        next-regen sensors to HA (softener_forecast.py). Republishing also
+        restores them after an HA restart, which drops REST-posted states."""
+        await asyncio.sleep(90)
+        while not self._stop.is_set():
+            try:
+                states = await run_db(self._softener_states_sync)
+                for entity_id, (state, attrs) in (states or {}).items():
+                    await self._ha.set_state(entity_id, state, attrs)
+            except Exception as e:
+                log.warning("Softener forecast publish failed (non-fatal): %s", e)
+            if await self._sleep_or_stop(600):
                 return
 
     async def _compute_leak_test_etc(

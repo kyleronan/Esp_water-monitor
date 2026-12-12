@@ -1203,11 +1203,19 @@ class CircuitEventDetector:
         except Exception as e:   # never let diagnostics break detection
             log.debug("[%s] propagation capture failed: %s", self.circuit, e)
 
+    def _transient_baseline(self, measured: float, current: float) -> float:
+        """Reference a pressure dip is measured from: the settled pressure, or
+        ``measured`` (3-5 s ago) when the settled value is not above ``current``.
+        Part-way through a pump cycle it can sit below the reading; the drop
+        would then be <= 0, which disables the pressure-recovery close and lets
+        later draws merge into the event."""
+        settled = self._settled_pressure_psi
+        return settled if settled is not None and settled > current else measured
+
     def _start_pressure_event(self, now: datetime, baseline: float,
                               current_pressure: float) -> None:
         self._pressure_recovered_since = None
-        if self._settled_pressure_psi is not None:
-            baseline = self._settled_pressure_psi
+        baseline = self._transient_baseline(baseline, current_pressure)
         drop = baseline - current_pressure
         log.info("[%s] event start (PRESSURE) — %.1f PSI drop (%.1f -> %.1f PSI)",
                  self.circuit, drop, baseline, current_pressure)
@@ -1243,8 +1251,7 @@ class CircuitEventDetector:
         if ev is None:
             return
 
-        if self._settled_pressure_psi is not None:
-            baseline = self._settled_pressure_psi
+        baseline = self._transient_baseline(baseline, current_pressure)
         drop = baseline - current_pressure
         ev.has_pressure_transient = True
         ev.start_trigger = "pressure+flow"

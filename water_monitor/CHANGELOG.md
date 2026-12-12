@@ -5,11 +5,16 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev69 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
+dev1–dev70 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
+- **Softener gallons until regen** — the monitor learns how much water your
+  softener treats between regenerations and publishes five sensors to Home
+  Assistant (`sensor.water_monitor_softener_gallons_until_regen`, `_gallons_since_regen`,
+  `_gallons_per_cycle`, `_next_regen`, `_last_regen`). Settings → Water Softener
+  takes an optional gallons-per-regen figure to use instead (migration 20260911).
 - **Simpler Settings** — no more ⚙ Show Advanced switch. Settings are grouped
   as Your home / Water circuits / Device / Preferences / System, and each
   circuit has Basics, Alerts & Shut-off, Learning and Hardware tabs; rarely
@@ -515,6 +520,22 @@ makes the add-on survive that.
 
 ### Bug Fixes
 
+- **A draw during a leak test is no longer reported as a leak** — when pressure
+  holds steady and then drops all at once, a fixture opened. The test shows as
+  "Aborted — water in use" and a scheduled one tries again 15 minutes later, up
+  to three tries a night. A drop that starts right away still alerts, and is
+  tested once more to confirm. Past tests are re-read too (migration 20260912).
+- **Leak tests run at the hour they picked** — midnight was read as "not set",
+  which moved the test to 5 am; and a "water in use" retry could be overwritten
+  by the next day's test.
+- **Separate draws no longer merge after a late pressure dip** — the dip could
+  be stored as zero or less, which kept the event open. On 9 December that
+  turned half a softener regeneration into a 75-minute shower.
+- **A toilet flush during a softener regeneration no longer splits it** — the
+  flush stays a toilet and the regeneration is still named (1 November went
+  unnamed; 1 October lost its last 20 minutes).
+- A weekly re-train that reproduces the same model no longer re-checks every
+  stored verdict.
 - **Re-running setup no longer wipes your fixtures** — re-confirming the same
   ESP device keeps fixture groups and learning (a different device still
   starts over), and the device-check page can no longer be opened once setup

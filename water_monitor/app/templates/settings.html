@@ -537,7 +537,7 @@
               <label>Time (hour : minute){% if s.auto_learn_hour != False %} <span class="form-hint">auto-learned</span>{% endif %}</label>
               <div style="display:flex;gap:.35rem;align-items:center">
                 <input class="lt-time" type="number" name="run_hour" min="0" max="23" style="width:70px"
-                       value="{{ s.run_hour or 2 }}" {% if s.auto_learn_hour != False %}disabled{% endif %}>
+                       value="{{ s.run_hour if s.run_hour is number else 2 }}" {% if s.auto_learn_hour != False %}disabled{% endif %}>
                 <span>:</span>
                 <input class="lt-time" type="number" name="run_minute" min="0" max="59" style="width:70px"
                        value="{{ s.run_minute or 0 }}" {% if s.auto_learn_hour != False %}disabled{% endif %}>
@@ -1178,6 +1178,19 @@
                   leave this off and enter the start time as it is on the house clock today.</div>
               </div>
             </label>
+            <div class="sett-form-grid" style="margin-bottom:14px">
+              <div class="sett-form-group">
+                <label for="sett_softener_gallons">Gallons between regenerations</label>
+                <input type="number" id="sett_softener_gallons"
+                       name="softener_gallons_per_regen" min="1" max="20000" step="1"
+                       placeholder="learned from your regens"
+                       value="{{ '%g' % profile.softener_gallons_per_regen if profile.softener_gallons_per_regen else '' }}">
+                <span class="sett-toggle-desc">Optional. The monitor publishes
+                  “Softener gallons until regen” and “Softener next regen” to Home
+                  Assistant; leave this blank and it learns the figure from your
+                  last regens.</span>
+              </div>
+            </div>
           </div>
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>

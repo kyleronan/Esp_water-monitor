@@ -121,6 +121,10 @@ CREATE TABLE IF NOT EXISTS home_profile (
     -- daylight saving; else the UTC offset (minutes) in force when the start
     -- time was saved, which a timer that ignores daylight saving keeps all year.
     softener_clock_utc_offset_min  INTEGER,
+    -- Softener forecast (migration 20260911): gallons the softener treats per
+    -- regeneration. NULL = use the cycle size learned from the add-on's own
+    -- regens (softener_forecast.py); a figure here replaces it.
+    softener_gallons_per_regen     REAL,
     -- Auto-hygiene of over-merged / inflated events (dev.38 + dev.39). DEFAULT 1
     -- since dev.39: the background pass re-imports such events split/shrunk, and is
     -- now safe to run by default — the reprocess is ATOMIC (delete is restored if the
@@ -1261,7 +1265,8 @@ CREATE TABLE IF NOT EXISTS leak_test_history (
     -- settle_loss_psi is the water that escaped before measurement began.
     -- monitor_minutes excludes travel and settle. est_leak_ml_min is the
     -- decay rate times the circuit's compliance. draw_verdict flags a test
-    -- invalidated by real water use ('demand' | 'clean' | 'unavailable').
+    -- invalidated by real water use ('demand' = litres came back on reopen,
+    -- 'held_then_drop' = held flat then fell at once | 'clean' | 'unavailable').
     closed_psi             REAL,
     settle_loss_psi        REAL,
     monitor_minutes        REAL,

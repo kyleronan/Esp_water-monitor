@@ -785,6 +785,8 @@ _SOFTENER_BACKWASH_MIN_VOL_L: float = 30.0  # a TERMINAL backwash/refill is a bi
 #                                             (~220 L observed); a brief high-peak
 #                                             blip mid-brine (<30 L) is not, so it must
 #                                             not trip the post-backwash low-flow cutoff
+_SOFTENER_FLUSH_RESUME_S: float = 180.0     # a flush mid-brine is stepped over when brine
+#                                             draws (~70 s apart) sit this close on both sides
 # NOTE: a real regen is multi-draw (brine + >=1 backwash/rinse), but the gate is a
 # REQUIRED backwash (see detect_softener_sessions), not an event count — a lone low-flow
 # span and a multi-fragment low-flow chain are BOTH rejected when no >=30 L fill exists.
@@ -827,8 +829,9 @@ def detect_softener_sessions(
     spans >= ``_SOFTENER_MIN_SPAN_MIN``, and that contains a REAL backwash (a
     >= ``_SOFTENER_BACKWASH_MIN_VOL_L`` non-low fill, in-chain or trailing up to
     ``_SOFTENER_BACKWASH_TAIL_MIN`` past the run). A flush-shaped event ends the
-    run — a 3 am flush during a regen is irreducibly ambiguous and stays with the
-    per-event tiers.
+    run, unless it lands mid-brine with low-flow draws within
+    ``_SOFTENER_FLUSH_RESUME_S`` on both sides: the chain then steps over it and
+    the flush stays with the per-event tiers (Nov 1: a 02:35 flush split a regen).
 
     ``band_center_min`` is minutes-since-LOCAL-midnight (parse_hhmm_to_minutes);
     ``tz`` converts each stored-UTC start_ts to local so the band is DST-correct,
@@ -902,6 +905,14 @@ def detect_softener_sessions(
         while j < n:
             s2, e2, r2 = evs[j]
             if is_flush_shaped(_softener_feat(r2), calib):
+                nxt = evs[j + 1] if j + 1 < n else None
+                if (last_bw_end is None and nxt is not None
+                        and (s2 - last_end).total_seconds() <= _SOFTENER_FLUSH_RESUME_S
+                        and (nxt[0] - e2).total_seconds() <= _SOFTENER_FLUSH_RESUME_S
+                        and _is_low(nxt[2])
+                        and not is_flush_shaped(_softener_feat(nxt[2]), calib)):
+                    j += 1                        # mid-brine flush: not the softener's
+                    continue
                 break
             if (s2 - last_end).total_seconds() > chain_gap:
                 break

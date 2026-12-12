@@ -524,7 +524,7 @@
             data-drop="{{ (t.pressure_drop_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.pressure_drop_psi is not none else '—' }}"
             data-drop-rate="{{ '%.4f %s/min'|format(drop_rate * pressure_factor, pressure_unit) if drop_rate is not none else '—' }}"
             data-settle-loss="{{ (t.settle_loss_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.settle_loss_psi is not none else '—' }}"
-            data-leak-rate="{{ '%.1f %s/day'|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min else '—' }}"
+            data-leak-rate="{{ '%.1f %s/day'|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min and lt.category != 'other' else '—' }}"
             data-reopen="{{ '%.2f %s'|format(t.post_restore_volume_l * vol_factor, vol_unit) if t.post_restore_volume_l is not none else '—' }}"
             data-draw-verdict="{{ t.draw_verdict or '' }}"
             data-monitor="{{ '%.2f min'|format(t.monitor_minutes) if t.monitor_minutes else '—' }}"
@@ -546,7 +546,7 @@
             </span>
             {% endif %}
             {# Acknowledge a benign failure (or undo). Display-only. #}
-            {% if _r.startswith('Failed') and is_admin %}
+            {% if _r.startswith('Failed') and lt.category != 'other' and is_admin %}
             <form method="post" action="{{ ingress_path }}/history/api/leak-tests/{{ t.id }}/dismiss"
                   style="display:inline;margin:0 0 0 6px"
                   onclick="event.stopPropagation()">
@@ -563,7 +563,7 @@
           <td class="hist-td hist-td-mono">{{ "%.4f %s/min"|format(drop_rate * pressure_factor, pressure_unit) if drop_rate is not none else "—" }}</td>
           <td class="hist-td hist-td-mono">{{ (t.settle_loss_psi * pressure_factor)|round(pressure_decimals) if t.settle_loss_psi is not none else "—" }}</td>
           {# mL/min → volume/day in the user's unit (1440 min/day, 1000 mL/L). #}
-          <td class="hist-td hist-td-mono">{{ "%.1f %s/day"|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min else "—" }}</td>
+          <td class="hist-td hist-td-mono">{{ "%.1f %s/day"|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min and lt.category != 'other' else "—" }}</td>
           <td class="hist-td">{{ "%.1f min"|format(t.duration_minutes) if t.duration_minutes else "—" }}</td>
           {# Cross-circuit verdict while this line was isolated.
              Tests are deliberately short (a long isolation window invites false
@@ -2170,6 +2170,10 @@ document.addEventListener('DOMContentLoaded', () => {
     'Water came back through the meter as soon as the valve reopened, so a ' +
     'fixture was running during the test — that is what pushed the pressure ' +
     'down, not a leak. Nothing to chase; it will run again on schedule.';
+  const LT_HELD_EXPLAIN =
+    'Pressure held steady and then dropped all at once, which is what a ' +
+    'fixture opening looks like. A leak falls from the start. Nothing to ' +
+    'chase; scheduled tests try again up to twice the same night.';
   const LT_IGNORED_EXPLAIN =
     'Pressure did fall during this test, but you marked the failure as ' +
     'known — so it shows in amber and is left out of the passed/failed count. ' +
@@ -2177,12 +2181,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function openLeakModal(row) {
     const d = row.dataset;
-    const demand = d.drawVerdict === 'demand' && (d.result || '').startsWith('Failed');
+    const failed = (d.result || '').startsWith('Failed');
     const badge = document.getElementById('ltm-badge');
     badge.className = 'pill ' + (d.pill || 'pill-neutral');
     badge.textContent = d.label || 'Unknown';
     document.getElementById('ltm-explain').textContent   =
-      demand ? LT_DEMAND_EXPLAIN
+      failed && d.drawVerdict === 'demand' ? LT_DEMAND_EXPLAIN
+             : failed && d.drawVerdict === 'held_then_drop' ? LT_HELD_EXPLAIN
              : d.category === 'ignored' ? LT_IGNORED_EXPLAIN
              : ltExplain(d.result);
     document.getElementById('ltm-time').textContent      = fmtTs(d.ts);

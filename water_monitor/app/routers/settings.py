@@ -1807,6 +1807,14 @@ async def water_softener_update(request: Request):
         return ingress_redirect(
             request, "/settings?msg=softener_time_required#fixtures")
     prev = await run_db(get_home_profile, orch.db)
+    # Gallons per regen: blank = learn it; a bad figure keeps the saved one.
+    raw_gal = (form.get("softener_gallons_per_regen") or "").strip()
+    try:
+        gal = float(raw_gal) if raw_gal else None
+        if gal is not None and not 0 < gal <= 20000:
+            raise ValueError(raw_gal)
+    except ValueError:
+        gal = prev["softener_gallons_per_regen"] if prev is not None else None
     await run_db(
         update_home_profile,
         orch.db,
@@ -1816,6 +1824,7 @@ async def water_softener_update(request: Request):
         softener_clock_utc_offset_min=(
             softener_offset_to_store(prev, start, follows_dst, get_home_timezone())
             if enabled else None),
+        softener_gallons_per_regen=gal if enabled else None,
     )
     return ingress_redirect(request, "/settings#fixtures")
 

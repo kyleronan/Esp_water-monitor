@@ -1061,7 +1061,11 @@ def retrain(conn: sqlite3.Connection, circuit: str, data_dir: str,
                               artifact=champion, pool=stats, **measured)
 
     tm.save(challenger, data_dir)
-    invalidated = _invalidate(conn, circuit, challenger) if apply_invalidation else 0
+    # With no new labels the fit comes out identical, and re-checking every
+    # verdict (~10,800 a week) can only give the same answers.
+    same_model = challenger.model_hash == champion.model_hash
+    invalidated = (_invalidate(conn, circuit, challenger)
+                   if apply_invalidation and not same_model else 0)
     log.info("[%s] challenger %s now serving (%s); %d verdict(s) queued for "
              "re-derivation", circuit, challenger.model_hash, verdict.reason,
              invalidated)

@@ -77,6 +77,19 @@ DEMAND_RESULTS = {
 # How far out to push a test that was deferred because water was running.
 RETRY_AFTER_DEMAND_MIN: int = 30
 
+# A scheduled test a draw interrupted runs again this many minutes after it
+# ended, up to MAX_TRIES in all. One try finds a clear line on about half the
+# nights while the humidifier runs; three find one on 19 of 20.
+RETRY_INTERRUPTED_MIN: int = 15
+MAX_TRIES: int = 3
+# Tries further apart than this belong to different scheduled runs.
+_TRIES_EXPIRE = timedelta(hours=12)
+
+# ``draw_verdict`` of a Failed test whose line held flat and then fell at once:
+# a valve opened. 'demand' = litres came back on reopen. Both mean water use.
+DRAW_HELD_THEN_DROP = "held_then_drop"
+DRAW_VERDICTS = ("demand", DRAW_HELD_THEN_DROP)
+
 # Post-restore watch (the reopen-slug backstop). Once the valve reopens,
 # anything drawn during the test has to come back through the meter. The window
 # and the demand bar are imported from leak_test_refill, which owns them: the
@@ -188,6 +201,8 @@ class LeakTestScheduler:
         self._ha_tz = ha_tz or timezone.utc
         self._stop = asyncio.Event()
         self._running_tests: Dict[str, bool] = {}
+        # circuit -> (first try's start, tries so far, a leak was seen).
+        self._tries: Dict[str, tuple] = {}
         self._tasks: Dict[str, Optional[asyncio.Task]] = {}
         # Strong refs for fire-and-forget guarded-run tasks so the GC can't
         # drop them mid-flight. _check_schedule spawns one per due test; the
@@ -379,6 +394,11 @@ class LeakTestScheduler:
         now = datetime.now(timezone.utc)
         if now >= next_run:
             log.info("[%s] scheduled leak test due — running", circuit)
+            # Advance next_run_at BEFORE dispatch: the test may move it closer
+            # (a deferral or a retry), and an advance landing later would erase
+            # that. after_trigger=True prevents auto-learn from scheduling
+            # another run today if it picked a later hour.
+            await self._update_next_run(circuit, schedule, after_trigger=True)
 
             async def _run_guarded():
                 try:
@@ -395,11 +415,33 @@ class LeakTestScheduler:
             t = asyncio.create_task(_run_guarded())
             self._pending_scheduled.add(t)
             t.add_done_callback(self._pending_scheduled.discard)
-            # next_run_at is advanced immediately after dispatch, not after
-            # completion, so a failed background start still consumes the slot.
-            # after_trigger=True prevents auto-learn from scheduling another run
-            # today if it picked a later hour.
-            await self._update_next_run(circuit, schedule, after_trigger=True)
+
+    async def _plan_retry(self, circuit: str, run_at: datetime,
+                          demand: bool, leak: bool) -> Optional[datetime]:
+        """Move the next run closer when this scheduled test settled nothing.
+
+        ``demand`` = a draw interrupted it: try again, up to MAX_TRIES. ``leak``
+        = it failed without a draw's shape: already alerted, and tested once
+        more to confirm. Returns the retry time (UTC), or None.
+        """
+        first, tries, leak_seen = self._tries.get(circuit, (run_at, 0, False))
+        if run_at - first > _TRIES_EXPIRE:
+            first, tries, leak_seen = run_at, 0, False
+        tries += 1
+        if tries >= MAX_TRIES or not (demand or (leak and not leak_seen)):
+            self._tries.pop(circuit, None)
+            return None
+        candidate = (datetime.now(timezone.utc)
+                     + timedelta(minutes=RETRY_INTERRUPTED_MIN))
+        retry_at = (await run_db(self._push_past_softener_blackout,
+                                 candidate.astimezone(self._ha_tz), circuit)
+                    ).astimezone(timezone.utc)
+        await run_db(upsert_leak_test_schedule, self._db, circuit,
+                     next_run_at=retry_at.isoformat())
+        self._tries[circuit] = (first, tries, leak_seen or leak)
+        log.info("[%s] leak test try %d of %d settled nothing — next try %s",
+                 circuit, tries, MAX_TRIES, retry_at.isoformat())
+        return retry_at
 
     async def _update_next_run(self, circuit: str, schedule: Any,
                                *, after_trigger: bool = False) -> None:
@@ -426,11 +468,9 @@ class LeakTestScheduler:
             # scheduler's async loop stays responsive while it runs.
             best_hour = await run_db(self.learn_best_hour, circuit)
             if best_hour is not None:
-                current_hour = schedule.get("run_hour") if isinstance(schedule, dict) \
-                    else schedule["run_hour"]
-                current_hour = current_hour or 2
+                current_hour = _row_get(schedule, "run_hour")
                 if best_hour != current_hour:
-                    log.info("[%s] auto-learn updating run_hour %02d→%02d from usage history",
+                    log.info("[%s] auto-learn updating run_hour %s→%02d from usage history",
                              circuit, current_hour, best_hour)
                     await run_db(upsert_leak_test_schedule, self._db,
                                  circuit, run_hour=best_hour)
@@ -810,9 +850,13 @@ class LeakTestScheduler:
         # Last rung of the demand ladder, and the only one that needs no
         # firmware support. Runs after the row exists and BEFORE the
         # notification, so a toilet flush never fires "leak detected".
-        draw_verdict = None
+        failed = final_result.startswith("Failed")
+        held = failed and held_then_dropped(
+            baseline_psi, threshold_psi, monitor_samples)
+        draw_verdict = DRAW_HELD_THEN_DROP if held else None
         try:
-            draw_verdict = await self._post_restore_draw_check(circuit_cfg)
+            draw_verdict = await self._post_restore_draw_check(
+                circuit_cfg, held=held)
         except Exception as e:
             log.warning("[%s] post-restore draw check failed (non-fatal): %s",
                         circuit, e)
@@ -831,12 +875,20 @@ class LeakTestScheduler:
         except Exception as e:
             log.warning("[%s] refill tagging failed (non-fatal): %s", circuit, e)
 
-        demand = (final_result in DEMAND_RESULTS) or (draw_verdict == "demand")
+        demand = (final_result in DEMAND_RESULTS) or (draw_verdict in DRAW_VERDICTS)
         effective_result = (
-            "Aborted — water in use during test"
-            if demand and final_result.startswith("Failed")
+            "Aborted — water in use during test" if demand and failed
             else final_result
         )
+
+        retry_at = None
+        if triggered_by == "scheduled":
+            try:
+                retry_at = await self._plan_retry(
+                    circuit, run_at, demand=demand, leak=failed and not demand)
+            except Exception as e:
+                log.warning("[%s] could not schedule a leak-test retry: %s",
+                            circuit, e)
 
         await run_db(upsert_leak_test_schedule, self._db, circuit,
                      last_run_at=run_at.isoformat(),
@@ -851,15 +903,17 @@ class LeakTestScheduler:
         elif am and not passed and notify_fail and "Passed" not in final_result:
             if demand:
                 # Never "leak detected" — a fixture was running, so the test
-                # measured demand, not the plumbing.
-                await am.fire(
-                    circuit, "leak_test",
-                    title=f"Water Monitor — Leak test ({name})",
-                    message=(f"{effective_result}. Water was being used, so the "
-                             "test could not measure the line. It will run "
-                             "again on schedule."),
-                    notification_id=f"water_leak_test_result_{circuit}",
-                )
+                # measured demand, not the plumbing. Silent while a retry is
+                # coming: that one will report.
+                if retry_at is None:
+                    await am.fire(
+                        circuit, "leak_test",
+                        title=f"Water Monitor — Leak test ({name})",
+                        message=(f"{effective_result}. Water was being used, so the "
+                                 "test could not measure the line. It will run "
+                                 "again on schedule."),
+                        notification_id=f"water_leak_test_result_{circuit}",
+                    )
             elif "Failed" in final_result or "leak" in final_result.lower():
                 await am.alert_leak_test_failed(
                     circuit, pressure_drop or 0, name)
@@ -890,6 +944,7 @@ class LeakTestScheduler:
             "pressure_drop_psi": pressure_drop,
             "est_leak_ml_min":  est_leak,
             "draw_verdict":     draw_verdict,
+            "retry_at":         retry_at.isoformat() if retry_at else None,
             "passed":           passed,
         }
 
@@ -970,14 +1025,16 @@ class LeakTestScheduler:
         return round(total_psi / span * compliance, 2)
 
     async def _post_restore_draw_check(
-        self, circuit_cfg: Any) -> Optional[str]:
+        self, circuit_cfg: Any, held: bool = False) -> Optional[str]:
         """Reopen-slug backstop — was a fixture running during the test?
 
         With the valve shut the meter is blind by construction, so the only
         remaining witness is what comes back through it once the valve reopens.
         A micro leak refills millilitres; a toilet that was flushed during the
-        test finishes its fill and pulls litres. Annotates the row and returns
-        the verdict; never raises into the caller's result.
+        test finishes its fill and pulls litres. ``held`` = the pressure trace
+        already showed a draw, for the small ones this check cannot see.
+        Annotates the row and returns the verdict; never raises into the
+        caller's result.
         """
         circuit = circuit_cfg.circuit
         vol_entity = getattr(circuit_cfg, "volume_sensor", "")
@@ -987,7 +1044,11 @@ class LeakTestScheduler:
             try:
                 await asyncio.wait_for(self._stop.wait(),
                                        timeout=POST_RESTORE_WATCH_S)
-                return None      # shutting down — leave the row alone
+                if held:         # shutting down — the trace still stands
+                    await run_db(self._store_draw_verdict_sync, circuit, None,
+                                 DRAW_HELD_THEN_DROP)
+                    return DRAW_HELD_THEN_DROP
+                return None      # nothing measured — leave the row alone
             except asyncio.TimeoutError:
                 pass
             end_total = await self._read_float(vol_entity)
@@ -997,6 +1058,8 @@ class LeakTestScheduler:
                     slug = round(delta, 3)
                     verdict = ("demand" if delta >= POST_RESTORE_DEMAND_L
                                else "clean")
+        if held and verdict != "demand":
+            verdict = DRAW_HELD_THEN_DROP
         try:
             # DB hop after the HA volume reads. NO re-check: this stamps the
             # verdict onto the row for the test that just ran, and the values
@@ -1160,18 +1223,28 @@ class LeakTestScheduler:
 
         now_local  = now.astimezone(self._ha_tz)
         freq       = schedule["frequency"]
-        run_hour   = schedule["run_hour"]   or 2
+        run_hour   = schedule["run_hour"]       # 0 is midnight, not unset
+        if run_hour is None:
+            run_hour = 2
         run_minute = schedule["run_minute"] or 0
 
         if freq == "daily":
-            candidate = now_local.replace(hour=run_hour, minute=run_minute,
-                                          second=0, microsecond=0)
+            today = now_local.replace(hour=run_hour, minute=run_minute,
+                                      second=0, microsecond=0)
+
+            # Compared AFTER the blackout push: a recompute between run_hour
+            # and the pushed time must keep today's test, not skip the day.
+            def _pushed(days: int):
+                return self._push_past_softener_blackout(
+                    today + timedelta(days=days), _row_get(schedule, "circuit"))
+
+            days = 0
+            candidate = _pushed(days)
             if candidate <= now_local:
-                candidate += timedelta(days=1)
+                days = 1
+                candidate = _pushed(days)
             if after_trigger and candidate - now_local < timedelta(hours=18):
-                candidate += timedelta(days=1)
-            candidate = self._push_past_softener_blackout(
-                candidate, _row_get(schedule, "circuit"))
+                candidate = _pushed(days + 1)
             return candidate.astimezone(timezone.utc)
 
         target_dow = schedule["day_of_week"] or 0   # 0=Monday
@@ -1288,6 +1361,40 @@ def _sustained_drop(baseline_psi, samples):
     median_psi = _median([p for _, p in tail])
     window_s = round((tail[-1][0] - tail[0][0]).total_seconds(), 1)
     return round(baseline_psi - median_psi, 2), window_s, tail[-1][0]
+
+
+# held_then_dropped: the line held this long, then fell within this long (three
+# 10 s polls). _HOLD_PSI is also capped at a sixth of the leak threshold, so a
+# leak draining at a steady rate can never satisfy both at any threshold.
+_HOLD_PSI = 0.5
+_HOLD_MIN_S = 30.0
+_DROP_MAX_S = 35.0
+
+
+def held_then_dropped(baseline_psi, threshold_psi, samples) -> bool:
+    """True when a FAILED test's line held flat and then fell past the threshold
+    at once: a valve opened somewhere. A leak drains the sealed section from the
+    first sample, so it has no hold. A line already falling when the test began
+    returns False — that trace cannot be told from a leak.
+
+    Do NOT add meter flow as evidence. The meter reads nothing while the valve
+    is shut; the flow seen around a failure is the reopen refill, ~3 s after the
+    threshold trips on every failure, and a real leak refills the same way.
+    """
+    if baseline_psi is None or not samples:
+        return False
+    hold_psi = min(_HOLD_PSI, float(threshold_psi or 3.0) / 6.0)
+    top = float(baseline_psi)
+    held_until = None
+    for t, p in samples:
+        top = max(top, p)
+        if top - p > hold_psi:
+            break
+        held_until = t
+    if held_until is None:
+        return False
+    return ((held_until - samples[0][0]).total_seconds() >= _HOLD_MIN_S
+            and (samples[-1][0] - held_until).total_seconds() <= _DROP_MAX_S)
 
 
 # Minimum samples per phase — a one-sample "median" is an instantaneous read

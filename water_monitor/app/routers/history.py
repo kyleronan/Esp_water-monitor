@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from ..circuit_compat import resolve_circuit
 from ..fixtures import FIXTURE_TYPE_LABELS, user_selectable_types
+from ..leak_test_scheduler import DRAW_VERDICTS
 from ..database import (
     _CYCLE_PULSE_WINDOW_SECONDS,
     _NOTE_KIND_SQL,
@@ -310,10 +311,10 @@ def classify_leak_test(t: dict) -> dict:
     if r.startswith("Passed"):
         return {"category": "pass", "label": "Passed",
                 "pill": "pill-green", "row": "hist-row-pass"}
-    if r.startswith("Failed") and t.get("draw_verdict") == "demand":
-        # 3.13.2 — litres came back through the meter when the valve reopened,
-        # so a fixture was running and the test measured the draw, not the
-        # plumbing. Presented as an abort: retry, don't go hunting for a drip.
+    if r.startswith("Failed") and t.get("draw_verdict") in DRAW_VERDICTS:
+        # Litres came back on reopen, or the line held flat and then fell at
+        # once: the test measured a fixture, not the plumbing. Presented as an
+        # abort: retry, don't go hunting for a drip.
         return {"category": "other", "label": "Aborted — water in use",
                 "pill": "pill-amber", "row": "hist-row-degraded"}
     if r.startswith("Failed") and t.get("user_dismissed"):
