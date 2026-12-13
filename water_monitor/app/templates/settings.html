@@ -1196,6 +1196,96 @@
         </form>
       </div>
 
+      {#- Humidifier: turned off for each leak test (control) and/or watched
+          for when it runs (sensor). The lists come from HA; with HA away
+          they are empty and a text box stands in. #}
+      {% set _hp = pickers.humidifier %}
+      <div class="sett-card" id="sett-humidifier">
+        <h3 class="sett-card-title">Humidifier</h3>
+        <p class="sett-card-desc">A humidifier that fills during a leak test makes
+          the test stop early or fail. If Home Assistant can switch it, the monitor
+          turns it off for each test and back on afterwards. If Home Assistant only
+          knows when it runs, the monitor notes that on the test. A failed test
+          stays failed either way.</p>
+        <form method="post" action="{{ ingress_path }}/settings/humidifier/update">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <div class="sett-form-grid" style="margin-bottom:14px">
+            <div class="sett-form-group">
+              <label for="sett_humidifier_entity">Humidifier or its smart plug</label>
+              {% if _hp.control %}
+              <select id="sett_humidifier_entity" name="humidifier_entity">
+                <option value="">None</option>
+                {% if profile.humidifier_entity and profile.humidifier_entity not in (_hp.control | map(attribute='entity_id') | list) %}
+                <option value="{{ profile.humidifier_entity }}" selected>{{ profile.humidifier_entity }}</option>
+                {% endif %}
+                {% for e in _hp.control %}
+                <option value="{{ e.entity_id }}" {% if e.entity_id == profile.humidifier_entity %}selected{% endif %}>{{ e.name }} ({{ e.entity_id }})</option>
+                {% endfor %}
+              </select>
+              {% else %}
+              <input type="text" id="sett_humidifier_entity" name="humidifier_entity"
+                     value="{{ profile.humidifier_entity or '' }}" placeholder="humidifier.living_room">
+              {% endif %}
+            </div>
+            <div class="sett-form-group">
+              <label for="sett_humidifier_circuit">Humidifier circuit</label>
+              <select id="sett_humidifier_circuit" name="humidifier_circuit">
+                {% for c in circuits %}
+                <option value="{{ c.circuit }}"
+                  {% if profile.humidifier_circuit == c.circuit
+                        or (not profile.humidifier_circuit and loop.first) %}selected{% endif %}>
+                  {{ c.display_name }}
+                </option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+          <div class="sett-toggle-row" style="margin-bottom:14px">
+            <div>
+              <span class="sett-toggle-label">Turn it off during leak tests</span>
+              <span class="sett-toggle-desc">Turned back on after each test, also
+                one that stops early. If the add-on restarts mid-test, it turns the
+                humidifier back on when it starts, and never leaves it off longer
+                than 45 minutes.</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" name="humidifier_pause_for_tests" value="1"
+                     {% if profile.humidifier_pause_for_tests %}checked{% endif %}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="sett-form-grid" style="margin-bottom:14px">
+            <div class="sett-form-group">
+              <label for="sett_humidifier_running_entity">Shows when it is running</label>
+              {% if _hp.running %}
+              <select id="sett_humidifier_running_entity" name="humidifier_running_entity">
+                <option value="">None</option>
+                {% if profile.humidifier_running_entity and profile.humidifier_running_entity not in (_hp.running | map(attribute='entity_id') | list) %}
+                <option value="{{ profile.humidifier_running_entity }}" selected>{{ profile.humidifier_running_entity }}</option>
+                {% endif %}
+                {% for e in _hp.running %}
+                <option value="{{ e.entity_id }}" {% if e.entity_id == profile.humidifier_running_entity %}selected{% endif %}>{{ e.name }} ({{ e.entity_id }})</option>
+                {% endfor %}
+              </select>
+              {% else %}
+              <input type="text" id="sett_humidifier_running_entity" name="humidifier_running_entity"
+                     value="{{ profile.humidifier_running_entity or '' }}" placeholder="binary_sensor.humidifier_running">
+              {% endif %}
+              <span class="sett-toggle-desc">A humidifier that reports when it is
+                humidifying, an on/off sensor, or a power sensor.</span>
+            </div>
+            <div class="sett-form-group">
+              <label for="sett_humidifier_running_w">Running above (W)</label>
+              <input type="number" id="sett_humidifier_running_w" name="humidifier_running_w"
+                     min="1" max="5000" step="1" placeholder="10"
+                     value="{{ '%g' % profile.humidifier_running_w if profile.humidifier_running_w else '' }}">
+              <span class="sett-toggle-desc">Power sensors only.</span>
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+      </div>
+
       {#- Fixture checklist. An unticked box does not submit, so every row the
           form shows also sends a hidden `listed` — the server tells "unticked"
           from "not shown" by that. The softener row mirrors has_water_softener
@@ -1304,6 +1394,36 @@
                     onclick="pruneNow(event)">Run pruning now</button>
           </div>
         </form>
+      </div>
+
+      {#- Bulk counterpart to the per-event Reprocess in History's event panel. #}
+      <div class="sett-card">
+        <h3 class="sett-card-title">Rebuild a date range from Home Assistant history</h3>
+        <p class="sett-card-desc">Fixes a garbled event that swallowed a whole day. Deletes the
+          circuit's automatic events in the range and rebuilds them from Home Assistant's
+          flow history. Your labelled, classified and ignored events are kept; rebuilt
+          events appear shortly.</p>
+        {% for ch in circuits %}
+        <div style="display:flex;gap:.5rem;align-items:center;justify-content:space-between;margin:.6rem 0;flex-wrap:wrap">
+          <strong>{{ ch.display_name }}</strong>
+          <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
+            <input type="date" id="repro-start-{{ ch.circuit }}" aria-label="Range start">
+            <span class="muted">→</span>
+            <input type="date" id="repro-end-{{ ch.circuit }}" aria-label="Range end">
+            <button type="button" class="btn btn-secondary btn-sm"
+                    onclick="devReimportRange('{{ ch.circuit }}')">🔄 Reprocess range</button>
+          </div>
+        </div>
+        {% endfor %}
+        <script>
+        // Start/end push each other (no locking bounds).
+        document.querySelectorAll('input[id^="repro-start-"]').forEach(function (s) {
+          const e = document.getElementById(s.id.replace('repro-start-', 'repro-end-'));
+          if (!e) return;
+          s.addEventListener('change', function () { if (e.value && s.value > e.value) e.value = s.value; });
+          e.addEventListener('change', function () { if (s.value && e.value < s.value) s.value = e.value; });
+        });
+        </script>
       </div>
 
       <p class="muted" style="font-size:.85rem">Automatic weekly backup is on the

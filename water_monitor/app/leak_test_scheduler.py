@@ -30,6 +30,9 @@ from .database import (
     run_db,
     upsert_leak_test_schedule)
 from .ha_client import HaClient
+from .humidifier_guard import (HumidifierGuard, HumidifierTry, applies_to,
+                               config_from_profile, read_running, stamp_try,
+                               PAUSE_SETTLE_S)
 from .leak_test_refill import (POST_RESTORE_WATCH_S,
                                POST_RESTORE_DEMAND_L,
                                reconcile_leak_test_refills)
@@ -208,6 +211,7 @@ class LeakTestScheduler:
         # drop them mid-flight. _check_schedule spawns one per due test; the
         # task removes itself from the set when done.
         self._pending_scheduled: set[asyncio.Task] = set()
+        self._humidifier = HumidifierGuard(ha, db, run_db, alert_manager)
 
     def stop(self) -> None:
         self._stop.set()
@@ -220,6 +224,13 @@ class LeakTestScheduler:
                 return
             except asyncio.TimeoutError:
                 pass
+
+            # A humidifier a restart or a failed restore left off goes back on.
+            try:
+                await self._humidifier.recover(
+                    {c for c, on in self._running_tests.items() if on})
+            except Exception as e:
+                log.warning("humidifier recovery failed: %s", e)
 
             for circuit_cfg in self._cfg.circuits:
                 try:
@@ -417,18 +428,22 @@ class LeakTestScheduler:
             t.add_done_callback(self._pending_scheduled.discard)
 
     async def _plan_retry(self, circuit: str, run_at: datetime,
-                          demand: bool, leak: bool) -> Optional[datetime]:
+                          demand: bool, leak: bool,
+                          humidifier: bool = False) -> Optional[datetime]:
         """Move the next run closer when this scheduled test settled nothing.
 
         ``demand`` = a draw interrupted it: try again, up to MAX_TRIES. ``leak``
         = it failed without a draw's shape: already alerted, and tested once
-        more to confirm. Returns the retry time (UTC), or None.
+        more to confirm. ``humidifier`` = it failed while the humidifier ran:
+        already alerted, and gets every remaining try. Returns the retry time
+        (UTC), or None.
         """
         first, tries, leak_seen = self._tries.get(circuit, (run_at, 0, False))
         if run_at - first > _TRIES_EXPIRE:
             first, tries, leak_seen = run_at, 0, False
         tries += 1
-        if tries >= MAX_TRIES or not (demand or (leak and not leak_seen)):
+        if tries >= MAX_TRIES or not (demand or humidifier
+                                      or (leak and not leak_seen)):
             self._tries.pop(circuit, None)
             return None
         candidate = (datetime.now(timezone.utc)
@@ -512,7 +527,6 @@ class LeakTestScheduler:
         valve-type / softener-blackout / live-flow, then start.
         """
         circuit = circuit_cfg.circuit
-        name    = circuit_cfg.label
         run_at  = datetime.now(timezone.utc)
 
         # --- Pre-check: valve open ---
@@ -591,6 +605,66 @@ class LeakTestScheduler:
                     log.warning("[%s] could not reschedule deferred test: %s",
                                 circuit, _ex)
                 return {"result": result, "skipped": True}
+
+        # --- Humidifier: off for this try, back on once it is over ---
+        hum = await self._humidifier_start(circuit)
+        try:
+            return await self._execute_sealed(
+                circuit_cfg, run_at, notify_pass, notify_fail, triggered_by,
+                hum)
+        finally:
+            await self._humidifier_finish(circuit, run_at, hum)
+
+    async def _humidifier_start(self, circuit: str) -> Optional[HumidifierTry]:
+        """This try's humidifier record, after turning it off when set to.
+        None = no humidifier on this circuit. Never stops the test."""
+        try:
+            cfg = config_from_profile(
+                await run_db(get_home_profile, self._db))
+            if cfg is None or not applies_to(
+                    cfg, circuit, self._cfg.circuits[0].circuit):
+                return None
+            hum = HumidifierTry(cfg)
+            if cfg.pause:
+                hum.control = await self._humidifier.pause(cfg, circuit)
+                if hum.control == "paused":
+                    try:            # let a fill it cut off stop registering
+                        await asyncio.wait_for(self._stop.wait(),
+                                               timeout=PAUSE_SETTLE_S)
+                    except asyncio.TimeoutError:
+                        pass
+            return hum
+        except Exception as e:
+            log.warning("[%s] humidifier pause failed (non-fatal): %s",
+                        circuit, e)
+            return None
+
+    async def _humidifier_finish(self, circuit: str, run_at: datetime,
+                                 hum: Optional[HumidifierTry]) -> None:
+        """Record the try and turn the humidifier back on. Runs however the
+        try ended; a humidifier still off is retried by the minute loop."""
+        if hum is None:
+            return
+        try:
+            await run_db(stamp_try, self._db, circuit, run_at.isoformat(), hum)
+        except Exception as e:
+            log.warning("[%s] could not store humidifier record: %s",
+                        circuit, e)
+        if hum.control in ("paused", "failed"):
+            try:
+                await self._humidifier.restore()
+            except Exception as e:
+                log.warning("[%s] humidifier restore failed (minute loop "
+                            "retries): %s", circuit, e)
+
+    async def _execute_sealed(
+        self, circuit_cfg: Any, run_at: datetime, notify_pass: bool,
+        notify_fail: bool, triggered_by: str, hum: Optional[HumidifierTry],
+    ) -> Dict[str, Any]:
+        """_execute_test from the live-flow check on: the part a paused
+        humidifier stays off for, through the post-restore watch."""
+        circuit = circuit_cfg.circuit
+        name    = circuit_cfg.label
 
         # --- Pre-check: water already running ---
         # The firmware refuses too (result 11), but checking here avoids
@@ -701,6 +775,10 @@ class LeakTestScheduler:
 
                 result_str = await self._ha.get_state_value(
                     circuit_cfg.leak_test_result_sensor, "unknown")
+                if hum is not None and result_str not in TERMINAL_RESULTS:
+                    # Valve closing or closed: the window a fill would show in.
+                    hum.record(await read_running(self._ha, hum.cfg),
+                               datetime.now(timezone.utc))
 
                 # First sighting of "In progress" = the firmware has sealed the
                 # valve, settled, frozen its baseline and started measuring
@@ -881,11 +959,14 @@ class LeakTestScheduler:
             else final_result
         )
 
+        # Explanation only: never changes the result, the verdict or an alert.
+        hum_ran = bool(hum is not None and hum.ran)
         retry_at = None
         if triggered_by == "scheduled":
             try:
                 retry_at = await self._plan_retry(
-                    circuit, run_at, demand=demand, leak=failed and not demand)
+                    circuit, run_at, demand=demand, leak=failed and not demand,
+                    humidifier=hum_ran and failed and not demand)
             except Exception as e:
                 log.warning("[%s] could not schedule a leak-test retry: %s",
                             circuit, e)
@@ -916,7 +997,12 @@ class LeakTestScheduler:
                     )
             elif "Failed" in final_result or "leak" in final_result.lower():
                 await am.alert_leak_test_failed(
-                    circuit, pressure_drop or 0, name)
+                    circuit, pressure_drop or 0, name,
+                    note=(("The humidifier was running during this test, so "
+                           "its fill may be the cause. "
+                           + ("It will be tested again shortly."
+                              if retry_at is not None else ""))
+                          if hum_ran else ""))
             else:
                 # Other non-pass results (aborted, skipped)
                 await am.fire(
@@ -946,6 +1032,7 @@ class LeakTestScheduler:
             "draw_verdict":     draw_verdict,
             "retry_at":         retry_at.isoformat() if retry_at else None,
             "passed":           passed,
+            "humidifier_ran":   hum.ran if hum is not None else None,
         }
 
     async def _read_float(self, entity_id: str) -> Optional[float]:

@@ -531,7 +531,8 @@ class AlertManager:
 
     async def alert_leak_test_failed(self, circuit: str,
                                       pressure_drop_psi: float,
-                                      circuit_name: str) -> None:
+                                      circuit_name: str,
+                                      note: str = "") -> None:
         from .units import convert_pressure
         _prep = await run_db(self._fire_prep_sync, circuit, "leak_test")
         uc = _prep["unit_context"]
@@ -541,7 +542,8 @@ class AlertManager:
             title=f"🔴 Leak detected — {circuit_name}",
             message=(f"Micro leak test detected pressure decay of "
                      f"{val} {uc['pressure_unit']}. "
-                     "A slow leak may be present. Check the History page."),
+                     "A slow leak may be present. Check the History page."
+                     + (f" {note.strip()}" if note.strip() else "")),
             critical=True,
             prep=_prep,
         )

@@ -1,0 +1,165 @@
+{#- Leak-test detail pop-up + its script, once per page that includes
+    _leak_test_table.html. -#}
+{# ── Leak-test detail modal (read-only) ──────────────────────────── #}
+<div id="lt-modal" class="evt-modal-backdrop" aria-modal="true" role="dialog" aria-labelledby="lt-modal-title">
+  <div class="evt-modal">
+    <div class="evt-modal-header">
+      <h3 class="evt-modal-title" id="lt-modal-title">Leak test detail</h3>
+      <button id="lt-modal-close" aria-label="Close">✕</button>
+    </div>
+    <p class="lt-modal-status"><span id="ltm-badge" class="pill pill-neutral"></span></p>
+    <p id="ltm-explain" class="lt-modal-explain"></p>
+    <dl class="evt-modal-dl">
+      <dt>Time</dt>          <dd id="ltm-time"></dd>
+      <dt>Triggered by</dt>  <dd id="ltm-triggered"></dd>
+      <dt>Result</dt>        <dd id="ltm-result"></dd>
+      <dt>Baseline</dt>      <dd id="ltm-baseline"></dd>
+      <dt>Final</dt>         <dd id="ltm-final"></dd>
+      <dt>Pressure drop</dt> <dd id="ltm-drop"></dd>
+      <dt>Drop rate</dt>     <dd id="ltm-drop-rate"></dd>
+      <dt title="Pressure lost between the valve sealing and the start of measurement — water that escaped before the test could see it.">Lost settling</dt>
+      <dd id="ltm-settle-loss"></dd>
+      <dt title="Estimated loss, from the pressure given up and how much water this circuit's plumbing holds per PSI.">Estimated leak</dt>
+      <dd id="ltm-leak-rate"></dd>
+      <dt title="Water that came back through the meter after the valve reopened. Litres mean a fixture was running during the test.">After reopen</dt>
+      <dd id="ltm-reopen"></dd>
+      <dt>Humidifier</dt>    <dd id="ltm-humidifier"></dd>
+      <dt>Measured for</dt>  <dd id="ltm-monitor"></dd>
+      <dt>Duration</dt>      <dd id="ltm-duration"></dd>
+    </dl>
+  </div>
+</div>
+<script>
+// ── Leak-test detail modal (read-only) ───────────────────────────────────────
+(function () {
+  const modal = document.getElementById('lt-modal');
+  if (!modal) return;
+  const rows = document.querySelectorAll('.lt-row');
+
+  const LT_EXPLAIN = {
+    'Passed — no leak detected':
+      'Pressure held steady while the valve was closed — no sign of a leak on this circuit, down to the smallest loss this test can measure.',
+    'Failed — leak detected':
+      'Pressure fell steadily while the valve was closed, meaning water is escaping downstream. The estimated leak rate is below. Check for running toilets, dripping fixtures, or wet spots.',
+    'Not run — water in use':
+      'Skipped because water was already running. The test needs a quiet line — a draw in progress would read as a leak. It will run again at the next quiet period.',
+    'Aborted — water used while closing':
+      'The meter registered water moving while the valve was still closing, so a fixture was opened after the test began. Nothing is wrong with the line; re-run it when no water is being used.',
+    'Aborted — external pressure influence':
+      'Stopped because outside pressure changes (the street supply or the other circuit) made the reading unreliable. Try again during a quieter period.',
+    'Aborted — demand detected (sudden pressure drop)':
+      'Stopped because water was used during the test, causing a sudden pressure drop. Re-run it when no water is being used.',
+    'Stopped manually':
+      'The test was cancelled by hand before it finished, so there is no pass/fail result.',
+    'Not run — valve was closed (open valve first)':
+      'Skipped because the shutoff valve was already closed. Open the valve, then run the test again.',
+    'Not run — fault active (reset fault first)':
+      'Skipped because a safety fault is active. Clear the fault first, then run the test again.',
+    'Not run — water softener regenerating (deferred)':
+      'Skipped because the water softener was regenerating (it draws water and would look like a leak). It will run automatically at the next quiet period.',
+    'Not run — 3-port valve (drain-capable; micro leak test not applicable)':
+      'This circuit uses a 3-port (drain-capable) valve, which always vents a little pressure, so the micro leak test does not apply here. Expected — not a problem.',
+    'Timed out — no terminal result received':
+      'The device did not report a result in time, so the outcome is unknown. Usually a temporary communication hiccup — try running the test again.',
+    'cancelled': 'The test was cancelled before it produced a result.',
+  };
+  const LT_PREFIX = [
+    ['Passed', LT_EXPLAIN['Passed — no leak detected']],
+    ['Failed', LT_EXPLAIN['Failed — leak detected']],
+    ['Aborted', 'Stopped early because conditions made the reading unreliable. Try again during a quiet period.'],
+    ['Stopped', LT_EXPLAIN['Stopped manually']],
+    ['Timed out', LT_EXPLAIN['Timed out — no terminal result received']],
+    ['Not run', 'Skipped this time — see the Result line above for the specific reason.'],
+  ];
+  function ltExplain(r) {
+    if (!r) return 'No result was recorded for this test.';
+    if (LT_EXPLAIN[r]) return LT_EXPLAIN[r];
+    if (r.toLowerCase() === 'cancelled') return LT_EXPLAIN['cancelled'];
+    // Known prefixes (Not run / Aborted / …) first, so a pre-flight skip whose text
+    // happens to contain "leak" (the 3-port message) doesn't get the leak explanation.
+    for (const [p, m] of LT_PREFIX) if (r.startsWith(p)) return m;
+    // Any other wording that mentions a leak (and isn't a Pass) → leak explanation.
+    if (!r.startsWith('Passed') && r.toLowerCase().includes('leak')) return LT_EXPLAIN['Failed — leak detected'];
+    return r;
+  }
+  function fmtTs(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso); if (isNaN(d)) return iso;
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  // A failure the reopen slug proved was really water use gets the demand
+  // explanation, not the go-hunt-for-a-drip one — and one the user has ignored
+  // says so rather than telling them to go hunting. Both keyed off the SAME
+  // server-side verdict that drew the badge and fed the summary tally
+  // (data-category ← classify_leak_test), so nothing here can drift.
+  const LT_DEMAND_EXPLAIN =
+    'Water came back through the meter as soon as the valve reopened, so a ' +
+    'fixture was running during the test — that is what pushed the pressure ' +
+    'down, not a leak. Nothing to chase; it will run again on schedule.';
+  const LT_HELD_EXPLAIN =
+    'Pressure held steady and then dropped all at once, which is what a ' +
+    'fixture opening looks like. A leak falls from the start. Nothing to ' +
+    'chase; scheduled tests try again up to twice the same night.';
+  const LT_IGNORED_EXPLAIN =
+    'Pressure did fall during this test, but you marked the failure as ' +
+    'known — so it shows in amber and is left out of the passed/failed count. ' +
+    'The measurements are below; use "Un-ignore" on the row to count it again.';
+
+  function openLeakModal(row) {
+    const d = row.dataset;
+    const failed = (d.result || '').startsWith('Failed');
+    const badge = document.getElementById('ltm-badge');
+    badge.className = 'pill ' + (d.pill || 'pill-neutral');
+    badge.textContent = d.label || 'Unknown';
+    document.getElementById('ltm-explain').textContent   =
+      failed && d.drawVerdict === 'demand' ? LT_DEMAND_EXPLAIN
+             : failed && d.drawVerdict === 'held_then_drop' ? LT_HELD_EXPLAIN
+             : d.category === 'ignored' ? LT_IGNORED_EXPLAIN
+             : ltExplain(d.result);
+    document.getElementById('ltm-time').textContent      = fmtTs(d.ts);
+    document.getElementById('ltm-triggered').textContent = d.triggered || '—';
+    document.getElementById('ltm-result').textContent    = d.result || '—';
+    document.getElementById('ltm-baseline').textContent  = d.baseline || '—';
+    document.getElementById('ltm-final').textContent     = d.final || '—';
+    document.getElementById('ltm-drop').textContent      = d.drop || '—';
+    document.getElementById('ltm-drop-rate').textContent = d.dropRate || '—';
+    document.getElementById('ltm-settle-loss').textContent = d.settleLoss || '—';
+    document.getElementById('ltm-leak-rate').textContent = d.leakRate || '—';
+    document.getElementById('ltm-reopen').textContent    = d.reopen || '—';
+    const ltmHum = document.getElementById('ltm-humidifier');
+    ltmHum.textContent = d.humidifier || '';
+    ltmHum.hidden = ltmHum.previousElementSibling.hidden = !d.humidifier;
+    document.getElementById('ltm-monitor').textContent   = d.monitor || '—';
+    document.getElementById('ltm-duration').textContent  = d.duration || '—';
+    modal.classList.add('is-open'); modal.focus();
+  }
+  function closeLeakModal() { modal.classList.remove('is-open'); }
+
+  rows.forEach(row => {
+    row.addEventListener('click', () => openLeakModal(row));
+    row.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLeakModal(row); }
+    });
+  });
+  document.getElementById('lt-modal-close').addEventListener('click', closeLeakModal);
+  modal.addEventListener('click', e => { if (e.target === modal) closeLeakModal(); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && modal.classList.contains('is-open')) closeLeakModal();
+  });
+})();
+
+// "See N more" on each Leak Test History card.
+document.querySelectorAll('.lt-see-more').forEach(btn => {
+  const card = btn.closest('.hist-card');
+  btn.addEventListener('click', () => {
+    const open = btn.dataset.expanded !== '1';
+    if (card) card.querySelectorAll('tr.hist-extra-row').forEach(r => {
+      r.style.display = open ? 'table-row' : 'none';
+    });
+    btn.dataset.expanded = open ? '1' : '0';
+    btn.textContent = open ? 'See less' : btn.dataset.moreLabel;
+  });
+});
+</script>

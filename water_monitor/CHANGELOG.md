@@ -5,11 +5,26 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev70 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
+dev1–dev71 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
+- **Humidifier and leak tests** — Settings → Fixtures & Softener → Humidifier.
+  If Home Assistant can switch your humidifier, it is turned off for each leak
+  test and back on afterwards (also after an aborted test or a restart, and
+  never off for more than 45 minutes). If HA only knows when it runs, each test
+  records that, and Leak Test History (Valve & Tests) explains an aborted or
+  failed test with it. A
+  failed test stays failed and still alerts (migration 20260913).
+- **New History page** — one date range (Today, 7 days, 30 days, 6 months,
+  1 year, All or Custom, with ‹ › to step) drives the totals, the chart and the
+  list together. Tap a bar or a day to open it, with Back to the range. Events
+  open in a side panel beside the list (full screen on phones): pick the
+  fixture from one-tap buttons, Confirm guess, Save & next (j / k to move), no
+  page reload. Each device reopens History on the range it last picked. Leak
+  Test History moves to Valve & Tests, and Reprocess range to Settings › Data
+  Retention.
 - **Softener gallons until regen** — the monitor learns how much water your
   softener treats between regenerations and publishes five sensors to Home
   Assistant (`sensor.water_monitor_softener_gallons_until_regen`, `_gallons_since_regen`,

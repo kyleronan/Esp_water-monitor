@@ -2562,6 +2562,10 @@ def get_recent_events(
             params.append(bound)
     if fixture_type == "unlabelled":
         conditions.append(f"{_effective_sql} IS NULL")
+    elif fixture_type == "other":
+        # Rows the app could not name render as "Other" too, so the filter
+        # takes both the explicit label and the empty chain.
+        conditions.append(f"COALESCE({_effective_sql}, 'other') = 'other'")
     elif fixture_type:
         conditions.append(f"{_effective_sql} = ?")
         params.append(fixture_type)
@@ -2579,6 +2583,45 @@ def get_recent_events(
         sql += " LIMIT ?"
         params.append(int(limit))
     rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_range_rollup(conn: sqlite3.Connection, circuit: str,
+                     lo_utc: str, hi_utc: str,
+                     key_len: int = 13) -> List[Dict[str, Any]]:
+    """History totals for ``[lo_utc, hi_utc)`` in one pass, grouped on the
+    first ``key_len`` characters of start_ts (13 = the UTC hour; the caller
+    maps keys to local days and hours) and on the effective fixture type ``t``
+    (the History label chain; None when the app could not name it).
+
+    ``n`` counts real use (not-real rows are zeroed and hidden from the list),
+    ``vol`` is the effective volume, ``flagged``/``unrev`` the unusual events
+    and those not yet reviewed. ``fn``/``fv`` are the fixture breakdown's count
+    and volume, which also leave out leak-test refills."""
+    _suggested_sql = _suggested_type_vetoed_sql(get_toilet_flush_cap_litres(conn))
+    _effective_sql = _EFFECTIVE_FIXTURE_SQL_TMPL.format(suggested=_suggested_sql)
+    _vol = "COALESCE(e.volume_litres_effective, e.volume_litres, 0)"
+    _skip = (f"({_NOT_REAL_SQL} OR COALESCE(e.match_rejection_reason, '') "
+             f"= 'leak_test_refill')")
+    rows = conn.execute(f"""
+        SELECT substr(e.start_ts, 1, {int(key_len)}) AS k,
+               {_effective_sql} AS t,
+               SUM(CASE WHEN {_NOT_REAL_SQL} THEN 0 ELSE 1 END) AS n,
+               SUM({_vol}) AS vol,
+               SUM(CASE WHEN COALESCE(e.flagged, 0) = 1 THEN 1 ELSE 0 END)
+                   AS flagged,
+               SUM(CASE WHEN COALESCE(e.flagged, 0) = 1
+                         AND COALESCE(e.user_reviewed, 0) = 0
+                        THEN 1 ELSE 0 END) AS unrev,
+               SUM(CASE WHEN {_skip} THEN 0 ELSE 1 END) AS fn,
+               SUM(CASE WHEN {_skip} THEN 0 ELSE {_vol} END) AS fv
+        FROM events e
+        LEFT JOIN fixture_clusters fc
+               ON fc.circuit = e.circuit AND fc.id = e.cluster_id
+        LEFT JOIN fixtures f ON f.id = e.fixture_id
+        WHERE e.circuit = ? AND e.start_ts >= ? AND e.start_ts < ?
+        GROUP BY k, t
+    """, (circuit, lo_utc, hi_utc)).fetchall()
     return [dict(r) for r in rows]
 
 

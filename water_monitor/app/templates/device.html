@@ -57,9 +57,9 @@
         {% if c.leak_test_active or c.leak_test_running %}
         {{ leak_running(c) }}
         {% elif c.leak_test_result and c.leak_test_result not in ('No test run', 'unknown', 'unavailable') %}
-        {# Latest result only — links to the full log on the History page. #}
+        {# Latest result only — links to the full log below. #}
         <a style="text-decoration:none"
-           href="{{ ingress_path }}/history#leak-test-history"
+           href="#leak-test-history-{{ c.circuit }}"
            title="View full leak-test history">
           <span class="pill {% if 'Passed' in c.leak_test_result %}pill-green{% else %}pill-amber{% endif %}">
             {{ c.leak_test_result }}
@@ -106,6 +106,8 @@
     </p>
     {% endif %}{# is_admin — leak-test actions + schedule #}
   </div>
+
+  {% if c.leak_tests %}{% set ch = c %}{% include "_leak_test_table.html" %}{% endif %}
 
   {# Phase 3 — waveform-transport health #}
   {% if c.waveform %}
@@ -206,4 +208,5 @@
 </section>
 {% endfor %}
 
+{% include "_leak_test_modal.html" %}
 {% endblock %}

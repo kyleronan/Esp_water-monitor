@@ -61,6 +61,8 @@ async def device_page(request: Request):
         # Leak test schedule
         sched = db_payload["schedules"].get(circuit_cfg.circuit)
         state["schedule"] = dict(sched) if sched else {}
+        state["leak_tests"] = db_payload["leak_tests"].get(circuit_cfg.circuit, [])
+        state["pump_judge_min"] = db_payload["pump_judge_min"]
 
         # Waveform-transport health: addon-side counters (assembled /
         # firmware-flagged degraded / transport gaps) + the firmware's own dropped-
@@ -141,7 +143,23 @@ def _device_db_payload(db, circuits) -> dict:
             }
         except Exception:
             reconcile[c.circuit] = None
-    return {"schedules": schedules, "reconcile": reconcile}
+    # Leak Test History (moved here from History): the last 20 per circuit,
+    # with the verdict, transient-dip note and overnight pump fallback.
+    from .history import leak_tests_for_display, pump_judge_minutes
+    from ..database import get_home_profile, get_pump_regime_nights
+    leak_tests: dict = {}
+    try:
+        nights = {n["night_date"]: bool(n["any_detected"])
+                  for n in get_pump_regime_nights(db, limit=200)}
+        for c in circuits:
+            leak_tests[c.circuit] = leak_tests_for_display(
+                db, c.circuit, 20, nights, tz)
+        judge_min = pump_judge_minutes(get_home_profile(db))
+    except Exception:
+        log.warning("leak test history unavailable", exc_info=True)
+        judge_min = None
+    return {"schedules": schedules, "reconcile": reconcile,
+            "leak_tests": leak_tests, "pump_judge_min": judge_min}
 
 
 # ------------------------------------------------------------------

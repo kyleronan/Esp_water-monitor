@@ -1,0 +1,140 @@
+{#- Leak Test History for one circuit (Valve & Tests). Include with `ch` set to
+    the circuit's state dict carrying leak_tests (leak_tests_for_display) and
+    pump_judge_min. The detail pop-up and its script are _leak_test_modal.html,
+    included once per page. -#}
+{# ── Leak test history card ──────────────────────────────────────── #}
+{# id is the jump target for the "latest result" pill on the Valve & Tests page.
+   A circuit with no tests gets no card (empty boxes are noise). #}
+{% if ch.leak_tests %}
+<div class="hist-card" id="leak-test-history-{{ ch.circuit }}">
+  {%- set _lt = namespace(p=0, f=0, i=0) %}
+  {%- for t in ch.leak_tests %}{% if t.ui.category == 'pass' %}{% set _lt.p = _lt.p + 1 %}{% elif t.ui.category == 'fail' %}{% set _lt.f = _lt.f + 1 %}{% elif t.ui.category == 'ignored' %}{% set _lt.i = _lt.i + 1 %}{% endif %}{% endfor %}
+  <h3 class="hist-section-title">Leak Test History
+    <span class="hist-event-count">— last {{ ch.leak_tests|length }}:
+      <span class="hist-summary-pass">{{ _lt.p }} passed</span>
+      {%- if _lt.f %} · <span class="hist-summary-fail">{{ _lt.f }} failed</span>{% endif %}
+      {%- if _lt.i %} · <span class="hist-summary-ignored"
+            title="Failures you marked as known/benign — still listed below, just not counted as failures.">{{ _lt.i }} ignored</span>{% endif %}
+    </span>
+  </h3>
+  <div class="hist-table-wrap">
+    <table class="hist-table">
+      <thead>
+        <tr>
+          <th>Date</th>
+          <th>Triggered by</th>
+          <th>Result</th>
+          <th>Start ({{ pressure_unit }})</th>
+          <th>End ({{ pressure_unit }})</th>
+          <th>Drop</th>
+          <th>Drop rate</th>
+          <th title="Pressure lost between the valve sealing and the start of measurement. Large values mean most of the loss happened before the test could see it.">Lost settling</th>
+          <th title="Estimated water loss, from the pressure the line gave up and how much water this circuit's plumbing holds per PSI.">Leak rate</th>
+          <th>Duration</th>
+          <th>Pump check</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in ch.leak_tests %}
+        {# Rate over the MONITORED window where 3.13.2 recorded one; older rows
+           only have wall-clock duration, which includes travel and settle and
+           so understates the rate. #}
+        {% set _span = t.monitor_minutes or t.duration_minutes %}
+        {% set drop_rate = (t.pressure_drop_psi / _span) if (t.pressure_drop_psi is not none and _span) else none %}
+        {% set _r = t.result or '' %}
+        {# Badge + row tint resolved server-side (classify_leak_test in
+           routers/history.py), which is the same verdict the summary strip
+           counts on — the two can no longer drift. #}
+        {% set lt = t.ui %}
+        <tr class="lt-row {{ lt.row }}{% if loop.index > 3 %} hist-extra-row{% endif %}"{% if loop.index > 3 %} style="display:none"{% endif %}
+            tabindex="0" role="button" aria-label="Leak test detail"
+            data-ts="{{ t.run_at or '' }}"
+            data-triggered="{{ t.triggered_by or '—' }}"
+            data-result="{{ t.result or '' }}"
+            data-label="{{ lt.label }}" data-pill="{{ lt.pill }}" data-category="{{ lt.category }}"
+            data-baseline="{{ (t.baseline_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.baseline_psi is not none else '—' }}"
+            data-final="{{ (t.final_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.final_psi is not none else '—' }}"
+            data-drop="{{ (t.pressure_drop_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.pressure_drop_psi is not none else '—' }}"
+            data-drop-rate="{{ '%.4f %s/min'|format(drop_rate * pressure_factor, pressure_unit) if drop_rate is not none else '—' }}"
+            data-settle-loss="{{ (t.settle_loss_psi * pressure_factor)|round(pressure_decimals) ~ ' ' ~ pressure_unit if t.settle_loss_psi is not none else '—' }}"
+            data-leak-rate="{{ '%.1f %s/day'|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min and lt.category != 'other' else '—' }}"
+            data-reopen="{{ '%.2f %s'|format(t.post_restore_volume_l * vol_factor, vol_unit) if t.post_restore_volume_l is not none else '—' }}"
+            data-draw-verdict="{{ t.draw_verdict or '' }}"
+            data-humidifier="{{ t.humidifier_note or '' }}"
+            data-monitor="{{ '%.2f min'|format(t.monitor_minutes) if t.monitor_minutes else '—' }}"
+            data-duration="{{ '%.1f min'|format(t.duration_minutes) if t.duration_minutes else '—' }}">
+          <td class="hist-td hist-td-mono"><time data-ts="{{ t.run_at or '' }}">{{ (t.run_at or '')[:16] }}</time></td>
+          <td class="hist-td">{{ t.triggered_by or '—' }}</td>
+          <td class="hist-td">
+            {% if t.result %}<span class="pill {{ lt.pill }}">{{ lt.label }}</span>{% else %}—{% endif %}
+            {# Sustained-drop advisory. Display-only: the firmware
+               verdict above stays primary; this only ever recommends a
+               RETEST, never dismissal. #}
+            {% if t.transient_note %}
+            <span class="pill pill-amber" title="{{ t.transient_note }}">Transient dip — retest?</span>
+            {% endif %}
+            {# Humidifier ran during a failed try: explanation only, the row stays red. #}
+            {% if t.humidifier_ran and lt.category == 'fail' %}
+            <span class="pill pill-amber" title="{{ t.humidifier_note }}">Humidifier running — retest?</span>
+            {% endif %}
+            {% if t.sustained_drop_psi is not none %}
+            <span class="hist-td-mono" style="opacity:.75;font-size:.85em"
+                  title="Median fast-sensor pressure over the last ~{{ t.final_window_s or 20 }} s of the monitor window, subtracted from the frozen baseline — a held drop, as opposed to the instantaneous end-of-test reading in the Drop column.">
+              sustained {{ (t.sustained_drop_psi * pressure_factor)|round(pressure_decimals) }} {{ pressure_unit }}
+            </span>
+            {% endif %}
+            {# Acknowledge a benign failure (or undo). Display-only. #}
+            {% if _r.startswith('Failed') and lt.category != 'other' and is_admin %}
+            <form method="post" action="{{ ingress_path }}/history/api/leak-tests/{{ t.id }}/dismiss"
+                  style="display:inline;margin:0 0 0 6px"
+                  onclick="event.stopPropagation()">
+              <button type="submit" class="btn btn-ghost btn-sm"
+                      title="{% if t.user_dismissed %}Restore this failure to red{% else %}Mark this failure as known/benign (e.g. the test was interrupted by an update or someone ran water) — it turns amber instead of red{% endif %}">
+                {% if t.user_dismissed %}Un-ignore{% else %}Ignore{% endif %}
+              </button>
+            </form>
+            {% endif %}
+          </td>
+          <td class="hist-td hist-td-mono">{{ (t.baseline_psi * pressure_factor)|round(pressure_decimals) if t.baseline_psi is not none else "—" }}</td>
+          <td class="hist-td hist-td-mono">{{ (t.final_psi * pressure_factor)|round(pressure_decimals) if t.final_psi is not none else "—" }}</td>
+          <td class="hist-td hist-td-mono">{{ (t.pressure_drop_psi * pressure_factor)|round(pressure_decimals) if t.pressure_drop_psi is not none else "—" }}</td>
+          <td class="hist-td hist-td-mono">{{ "%.4f %s/min"|format(drop_rate * pressure_factor, pressure_unit) if drop_rate is not none else "—" }}</td>
+          <td class="hist-td hist-td-mono">{{ (t.settle_loss_psi * pressure_factor)|round(pressure_decimals) if t.settle_loss_psi is not none else "—" }}</td>
+          {# mL/min → volume/day in the user's unit (1440 min/day, 1000 mL/L). #}
+          <td class="hist-td hist-td-mono">{{ "%.1f %s/day"|format(t.est_leak_ml_min * 1.44 * vol_factor, vol_unit) if t.est_leak_ml_min and lt.category != 'other' else "—" }}</td>
+          <td class="hist-td">{{ "%.1f min"|format(t.duration_minutes) if t.duration_minutes else "—" }}</td>
+          {# Cross-circuit verdict while this line was isolated.
+             Tests are deliberately short (a long isolation window invites false
+             failures from occupant draws and thermal contraction), so on a
+             slow/quiet pump the in-window check can never earn 'quiet'. Rows it
+             couldn't rule on fall back to the nightly 3-hour pressure watch
+             around the same night (t.pump_overnight, attached display-time by
+             annotate_pump_overnight — never advice to run longer tests). #}
+          <td class="hist-td">
+            {% if t.pump_verdict == 'untested_side' %}
+              <span class="pill pill-amber" title="While this line was shut off for the test, the booster pump kept topping the system up ({{ t.other_circuit_cycles }} cycles) — the leak is likely on the other line, between the pump and this valve, or inside the pump's own check valve.">⚠ Leak elsewhere?</span>
+            {% elif t.pump_verdict == 'quiet' %}
+              <span class="pill pill-green" title="The booster pump never needed to top the system up while this line was isolated — no sign of a leak anywhere during the test.">Pump quiet</span>
+            {% elif t.pump_overnight == 'quiet' %}
+              <span class="pill pill-green" title="A short test ends before a healthy pump is due to cycle even once, so the test window itself can't judge the pump — but the nightly pressure watch covers three hours of these same small hours, and on {{ t.pump_overnight_night }} it saw no pump cycling at all. A leak big enough to matter keeps the pump topping the system up all night.">Quiet overnight</span>
+            {% elif t.pump_overnight == 'active' %}
+              <span class="pill pill-amber" title="This test's window couldn't judge the pump, but the nightly pressure watch found it cycling repeatedly on {{ t.pump_overnight_night }} — something was drawing the system down overnight. Check the pump notice on the dashboard.">⚠ Pump busy overnight</span>
+            {% elif t.pump_verdict == 'inconclusive' %}
+              <span class="pill pill-neutral" title="Not a sign of anything wrong — judging the pump from inside a test takes about three recharge cycles{% if ch.pump_judge_min %} (roughly {{ ch.pump_judge_min }} minutes at this pump's last measured pace){% endif %}, and tests are kept short on purpose to avoid false alarms from household water use and temperature swings. No overnight watch result is available for this night, so there's simply no pump verdict either way.">No pump verdict</span>
+            {% elif t.pump_verdict == 'unavailable' %}
+              <span class="pill pill-neutral" title="Couldn't read the other line's pressure for this test window, and no overnight watch result is available for this night.">—</span>
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if ch.leak_tests|length > 3 %}
+  <div style="margin-top:8px">
+    <button type="button" class="btn btn-ghost btn-sm lt-see-more" data-expanded="0"
+            data-more-label="See {{ ch.leak_tests|length - 3 }} more">See {{ ch.leak_tests|length - 3 }} more</button>
+  </div>
+  {% endif %}
+</div>
+{% endif %}

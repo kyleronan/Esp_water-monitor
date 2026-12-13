@@ -1644,7 +1644,8 @@ async def _ha_pickers(orch) -> dict:
     """Notify services + presence entities from HA for the pickers.
     Best-effort and time-boxed: an empty list falls back to typing."""
     import asyncio
-    out = {"notify": [], "presence": []}
+    out = {"notify": [], "presence": [],
+           "humidifier": {"control": [], "running": []}}
     if not getattr(orch, "ha", None):
         return out
     try:
@@ -1660,7 +1661,19 @@ async def _ha_pickers(orch) -> dict:
          for s in states
          if s.get("entity_id", "").split(".")[0] in ("person", "alarm_control_panel")),
         key=lambda e: e["entity_id"])
+    from ..humidifier_guard import entity_choices
+    out["humidifier"] = entity_choices(states, _own_entities(orch))
     return out
+
+
+def _own_entities(orch) -> set:
+    """The add-on's own device entities (valves, leak-test switches), which
+    must never be offered as the humidifier."""
+    own = set()
+    for c in getattr(getattr(orch, "_cfg", None), "circuits", None) or []:
+        own.update(v for v in vars(c).values()
+                   if isinstance(v, str) and "." in v)
+    return own
 
 
 def _split_csv(v: str) -> list:
@@ -1825,6 +1838,38 @@ async def water_softener_update(request: Request):
             softener_offset_to_store(prev, start, follows_dst, get_home_timezone())
             if enabled else None),
         softener_gallons_per_regen=gal if enabled else None,
+    )
+    return ingress_redirect(request, "/settings#fixtures")
+
+
+@router.post("/humidifier/update")
+async def humidifier_update(request: Request):
+    """The humidifier the leak test turns off and/or watches. An entity of
+    the wrong kind, or one of the add-on's own, is not stored."""
+    from ..humidifier_guard import CONTROL_DOMAINS, RUNNING_DOMAINS
+    orch = _orch(request)
+    form = await request.form()
+    own = _own_entities(orch)
+
+    def _pick(key, domains):
+        v = (form.get(key) or "").strip()
+        return v if v and v.split(".", 1)[0] in domains and v not in own else None
+
+    entity = _pick("humidifier_entity", CONTROL_DOMAINS)
+    running = _pick("humidifier_running_entity", RUNNING_DOMAINS)
+    try:
+        watts = float(form.get("humidifier_running_w") or "")
+        watts = watts if 0 < watts <= 5000 else None
+    except ValueError:
+        watts = None
+    await run_db(
+        update_home_profile, orch.db,
+        humidifier_entity=entity,
+        humidifier_pause_for_tests=1 if (
+            entity and form.get("humidifier_pause_for_tests") == "1") else 0,
+        humidifier_running_entity=running,
+        humidifier_running_w=watts,
+        humidifier_circuit=(form.get("humidifier_circuit") or "").strip() or None,
     )
     return ingress_redirect(request, "/settings#fixtures")
 

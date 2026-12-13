@@ -201,6 +201,19 @@ CREATE TABLE IF NOT EXISTS home_profile (
     -- says it lacks is never named by the auto tiers and leaves the label
     -- pickers. water_softener is NOT kept here: it follows has_water_softener.
     fixture_presence               TEXT,
+    -- Humidifier (migration 20260913). humidifier_entity (humidifier.* or
+    -- switch.*) is turned off for each leak-test try on humidifier_circuit
+    -- when humidifier_pause_for_tests is set. humidifier_running_entity says
+    -- when it runs: humidifier.* action, binary_sensor.*, or a power sensor.*
+    -- above humidifier_running_w. humidifier_hold_json is written BEFORE the
+    -- add-on turns it off and cleared once it is back on, so a restart finds
+    -- one left off and turns it back on.
+    humidifier_entity              TEXT,
+    humidifier_circuit             TEXT,
+    humidifier_pause_for_tests     INTEGER NOT NULL DEFAULT 0,
+    humidifier_running_entity      TEXT,
+    humidifier_running_w           REAL,
+    humidifier_hold_json           TEXT,
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -1301,7 +1314,14 @@ CREATE TABLE IF NOT EXISTS leak_test_history (
     addon_measure_reason   TEXT,     -- e.g. 'insufficient_samples' | 'within_noise' | 'other_valve_open'
     other_valve_state      TEXT,     -- B3 state record: 'open'|'closed'|'unknown'|'none'
     measured_noise_psi     REAL,     -- noise floor from detrended head samples
-    monitor_samples_json   TEXT      -- raw (ts, psi) fast samples, B4 retention
+    monitor_samples_json   TEXT,     -- raw (ts, psi) fast samples, B4 retention
+    -- Humidifier (migration 20260913), explanation only: never changes the
+    -- result or draw_verdict. control 'paused' | 'was_off' | 'failed' |
+    -- 'unavailable' | NULL (not set up); ran = seen running while the valve
+    -- was closed (1/0, NULL = no reading); running_s = seconds seen running.
+    humidifier_control     TEXT,
+    humidifier_ran         INTEGER,
+    humidifier_running_s   REAL
 );
 
 -- ==========================================================================

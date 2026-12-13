@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from ..circuit_compat import resolve_circuit
 from ..fixtures import FIXTURE_TYPE_LABELS, user_selectable_types
 from ..leak_test_scheduler import DRAW_VERDICTS
+from ..humidifier_guard import explain as humidifier_explain
 from ..database import (
     _CYCLE_PULSE_WINDOW_SECONDS,
     _NOTE_KIND_SQL,
@@ -19,11 +20,12 @@ from ..database import (
     clear_event_classification,
     count_not_real_events,
     get_absent_fixture_types,
-    get_daily_summaries,
     get_home_profile,
     get_leak_test_history,
     get_pump_regime_nights,
+    get_range_rollup,
     get_recent_events,
+    local_day_bounds_utc,
     local_day_of,
     note_locked_write,
     patch_event as _patch_event,
@@ -41,6 +43,7 @@ from ._helpers import (
     _orch,
     _tmpl,
     coerce_float,
+    coerce_int,
     ingress_redirect,
     reclassify_in_background,
     startup_gate)
@@ -397,103 +400,423 @@ def annotate_pump_overnight(tests, nights_by_date, ha_tz=None) -> None:
                 break
 
 
-def _collect_circuit_history_sync(
-    db,
-    circuits,
-    date_from: str,
-    date_to: str,
-    chart_range: str,
-    chart_from,
-    filter_param: str,
-    filter_circuit: str,
-    today,
-    show_hidden: bool = False,
-    filter_bar_raw: dict | None = None,
-) -> list[dict]:
-    """Synchronous bundle of the history page's per-circuit DB work.
+def pump_judge_minutes(profile) -> "int | None":
+    """How long a test window would need to be for the in-window pump check to
+    rule (3 × the home's last confirmed recharge period, clamped to the
+    detector's plausible band). Shown in the "No pump verdict" tooltip so the
+    pill stops being a mystery — NOT as advice to run longer tests."""
+    try:
+        _pp = profile["pump_detect_period_s"] if profile is not None else None
+        if _pp:
+            from ..pump_regime_math import PUMP_PERIOD_MIN_S, PUMP_PERIOD_MAX_S
+            _pp = min(max(float(_pp), PUMP_PERIOD_MIN_S), PUMP_PERIOD_MAX_S)
+            return int(-(-3.0 * _pp // 60.0))   # ceil to minutes
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    return None
 
-    Owns the per-circuit loop so the calling async handler can offload
-    it via run_db() in one executor hop. Everything inside is
-    plain sqlite3 + dict assembly — no awaits.
-    """
+
+def leak_tests_for_display(db, circuit: str, limit: int = 20,
+                           nights_by_date: "dict | None" = None,
+                           ha_tz=None) -> list:
+    """The last ``limit`` leak tests for a circuit, each carrying the verdict
+    the page shows (``ui``), the transient-dip advisory and the overnight pump
+    fallback. Shared by every page that lists leak tests."""
+    if nights_by_date is None:
+        nights_by_date = {n["night_date"]: bool(n["any_detected"])
+                          for n in get_pump_regime_nights(db, limit=200)}
+    tests = get_leak_test_history(db, circuit, limit=limit)
+    for _t in tests:
+        _t["ui"] = classify_leak_test(_t)
+        _t["transient_note"] = transient_dip_note(_t)
+        _t["humidifier_note"] = humidifier_explain(_t)
+    annotate_pump_overnight(tests, nights_by_date, ha_tz)
+    return tests
+
+
+def _enrich_events(db, circuit_cfg, events: list, units: dict) -> None:
+    """Display-time fields for History rows, in place: duplicate flags and the
+    events that cover a zeroed wrapper, the upgraded display signature, the
+    flow-shape word, the sparkline size tier, the 'contains' text and the
+    homeowner-facing anomaly reason. Display-only; nothing is written."""
     import json
     from ..feature_extractor import (SIGNATURE_POINTS, _wf_resample,
                                      classify_flow_shape, classify_magnitude_tier)
     from ..sparkline_tiers import cuts_for
-    from ..units import load_unit_context
-    _units = load_unit_context(db)
-    # Overnight pump-watch fallback for the leak-test Pump check column (see
-    # annotate_pump_overnight). Home-level: fetched once for every circuit.
+    # Overlap-duplicate provenance: link each zeroed wrapper to the kept
+    # event(s) that count its water (overlap_audit) so the panel can show where
+    # the "removed" volume went rather than reading like a loss. The UI keys
+    # the duplicate surfaces on the REASON, not the phantom bit (wrappers do
+    # not carry it). Full vs partial matters: a partial wrapper still holds
+    # real water and must not read as zeroed.
+    _dup_ids = [e["id"] for e in events
+                if e.get("match_rejection_reason") == "overlap_duplicate"]
+    for e in events:
+        _mrr_dup = e.get("match_rejection_reason") == "overlap_duplicate"
+        _veff = float(e.get("volume_litres_effective") or 0.0)
+        e["is_zeroed_duplicate"] = _mrr_dup and _veff < 0.1
+        e["is_partial_duplicate"] = _mrr_dup and _veff >= 0.1
+    _covering: dict = {}
+    if _dup_ids:
+        _ph = ",".join("?" * len(_dup_ids))
+        # Stale audit rows (events superseded by reprocess or removed by
+        # retention) are SKIPPED — their kept ids point at rows that no longer
+        # exist and would render as blank "covering event" links.
+        for _row in db.execute(
+                f"SELECT wrapper_event_id, kept_event_ids FROM overlap_audit "
+                f"WHERE wrapper_event_id IN ({_ph}) "
+                f"AND stale_reason IS NULL ORDER BY id", _dup_ids).fetchall():
+            try:
+                _kept = json.loads(_row["kept_event_ids"] or "[]")
+            except (ValueError, TypeError):
+                _kept = []
+            if _kept:   # later audit rows overwrite earlier (last verdict wins)
+                _covering[_row["wrapper_event_id"]] = _kept
+        _all_kept = sorted({i for ids in _covering.values() for i in ids})
+        _kept_meta: dict = {}
+        if _all_kept:
+            _ph = ",".join("?" * len(_all_kept))
+            for _row in db.execute(
+                    f"SELECT id, start_ts, volume_litres_effective "
+                    f"FROM events WHERE id IN ({_ph})", _all_kept).fetchall():
+                _kept_meta[_row["id"]] = _row
+        for e in events:
+            _kept = _covering.get(e.get("id"))
+            if not _kept:
+                continue
+            e["covering"] = [
+                {"id": k,
+                 "ts": (_kept_meta[k]["start_ts"] if k in _kept_meta else None),
+                 "vol_l": (round(float(_kept_meta[k]["volume_litres_effective"] or 0.0), 2)
+                           if k in _kept_meta else None)}
+                for k in _kept]
+    # Display-time signature upgrade: when an event's hi-res event_waveforms
+    # envelope is finer than its stored signature, rebuild a SIGNATURE_POINTS
+    # display signature from the per-bin peak envelope (same normalization +
+    # onset anchor as _flow_signature). The stored flow_signature_json is a
+    # cluster feature and is never rewritten; flow_shape derives from the same
+    # upgraded array, so the word and the sparkline agree.
+    _ids = [e["id"] for e in events if e.get("id")]
+    _envelopes: dict = {}
+    if _ids:
+        _ph = ",".join("?" * len(_ids))
+        for _row in db.execute(
+                f"SELECT event_id, flow_max_json FROM event_waveforms "
+                f"WHERE event_id IN ({_ph})", _ids).fetchall():
+            _envelopes[_row["event_id"]] = _row["flow_max_json"]
+    for e in events:
+        try:
+            _sig = json.loads(e.get("flow_signature_json") or "[]")
+        except (ValueError, TypeError):
+            _sig = []
+        if len(_sig) >= SIGNATURE_POINTS:
+            continue
+        _env_json = _envelopes.get(e.get("id"))
+        if not _env_json:
+            continue
+        try:
+            _env = [float(v) for v in json.loads(_env_json)]
+        except (ValueError, TypeError):
+            continue
+        if len(_env) <= len(_sig):
+            continue        # envelope no finer than the stored signature
+        _peak = max(_env)
+        if _peak <= 0:
+            continue
+        if _env[0] > 0:
+            _env = [0.0] + _env     # onset anchor, as in _flow_signature
+        e["flow_signature_json"] = json.dumps([
+            round(min(max(v / _peak, 0.0), 1.0), 4)
+            for v in _wf_resample(_env, SIGNATURE_POINTS)
+        ])
+    _tier_cuts = cuts_for(db, circuit_cfg.circuit, circuit_cfg.circuit_type)
+    for e in events:
+        try:
+            _sig = json.loads(e.get("flow_signature_json") or "[]")
+        except (ValueError, TypeError):
+            _sig = []
+        # FLOW-shape word, so "Shape" matches the flow sparkline it sits next to
+        # (the stored resistance_curve_shape describes the ΔP/Q pressure load).
+        e["flow_shape"] = classify_flow_shape(
+            _sig,
+            steady_state_fraction=e.get("steady_state_fraction"),
+            flow_rise_rate=e.get("flow_rise_rate_lpm_s"),
+            flow_fall_rate=e.get("flow_fall_rate_lpm_s"),
+            mid_event_flow_drop=e.get("mid_event_flow_drop_lpm"),
+            peak=e.get("peak_flow_lpm"),
+        )
+        # Size tier for the sparkline's vertical scale, from peak flow. A
+        # ZEROED not-real event's peak is pressure-window noise, so drop it and
+        # let the effective volume (0 → xs) decide.
+        _tier_vol = (e.get("volume_litres_effective")
+                     if e.get("volume_litres_effective") is not None
+                     else e.get("volume_litres"))
+        _tier_peak = e.get("peak_flow_lpm")
+        if (e.get("volume_litres_effective") is not None
+                and float(e.get("volume_litres_effective") or 0.0) < 0.1
+                and (e.get("is_pressure_restoration_phantom")
+                     or e.get("is_cross_talk")
+                     or e.get("is_low_flow_dribble")
+                     or e.get("match_rejection_reason") == "overlap_duplicate")):
+            _tier_peak = None
+        e["magnitude_tier"] = classify_magnitude_tier(
+            peak_flow_lpm=_tier_peak,
+            volume_litres=_tier_vol,
+            peak_cuts_lpm=_tier_cuts,
+        )
+        # Embedded fixtures hidden inside this event (a toilet flushed
+        # mid-shower), in the home's display units. Display-only.
+        try:
+            _emb = json.loads(e.get("embedded_fixtures_json") or "[]")
+        except (ValueError, TypeError):
+            _emb = []
+        e["embedded_label"] = _embedded_display_label(
+            _emb, units["vol_factor"], units["vol_unit"]) if _emb else ""
+        # Homeowner-facing anomaly reason: splits the one internal "flagged"
+        # bit into the cases that mean different things to the user.
+        if e.get("flagged"):
+            _at = e.get("anomaly_type") or ""
+            _vem = e.get("volume_estimation_method") or "raw"
+            if "suppression_averted" in _at:
+                e["anomaly_reason"] = "review_draw"
+            elif _vem == "pulsing_supply_envelope" or e.get("degraded_supply"):
+                e["anomaly_reason"] = "estimated"
+            elif "high_volume_type" in _at:
+                e["anomaly_reason"] = "high_usage_type"
+            elif "novel_pattern" in _at:
+                e["anomaly_reason"] = "novel"
+            elif "odd_hours" in _at:
+                e["anomaly_reason"] = "odd_time"
+            else:
+                e["anomaly_reason"] = "high_usage"
+        else:
+            e["anomaly_reason"] = ""
+
+
+# Vertical band the row sparkline fills, by size tier — bigger draws draw
+# taller. unknown/missing → small: an unsized event must not masquerade as a
+# full-height large draw.
+_SPARK_SCALE = {"xs": 0.3, "small": 0.5, "medium": 0.68, "large": 0.84, "xl": 1.0}
+
+
+def _json_list(raw):
+    import json
+    if not raw or raw in ("null", "None"):
+        return None
     try:
-        from ..event_rules import get_home_timezone
-        _ha_tz = get_home_timezone()
-    except Exception:
-        _ha_tz = None
-    _nights_by_date = {n["night_date"]: bool(n["any_detected"])
-                       for n in get_pump_regime_nights(db, limit=200)}
-    # The "hide not-real-use events" preference, read once for all circuits. One
-    # toggle hides EVERY volume-zeroing verdict — phantom, cross-talk, low-flow
-    # dribble — so the single "Not real use" label maps to a single switch.
-    # Display-only: their volume is already zeroed at detection, so hiding never
-    # changes a total. OR of the two legacy columns (kept in lockstep by the
-    # settings save) so an older profile that set only one still hides all.
+        v = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return v if isinstance(v, (list, dict)) else None
+
+
+def _sig_small(raw, peak: bool) -> list:
+    """A stored signature cut to at most 64 points, 2 decimals, for the row
+    sparkline and the panel's first draw (the panel then loads the hi-res
+    envelope). Flow keeps each bin's peak so a short spike survives;
+    pressure takes the bin mean."""
+    v = _json_list(raw)
+    if not isinstance(v, list) or not v:
+        return []
+    try:
+        v = [float(x) for x in v]
+    except (TypeError, ValueError):
+        return []
+    n = len(v)
+    if n > 64:
+        out = []
+        for i in range(64):
+            seg = v[i * n // 64:max((i + 1) * n // 64, i * n // 64 + 1)]
+            out.append(max(seg) if peak else sum(seg) / len(seg))
+        v = out
+    return [round(x, 2) for x in v]
+
+
+def _event_json(e: dict, circuit: str, review_ids: set) -> dict:
+    """One History row for the page script, in STORAGE units (litres, L/min,
+    psi, seconds); the script converts with window.UNITS."""
+    _flow = (e.get("true_avg_flow_lpm") if e.get("true_avg_flow_lpm") is not None
+             else e.get("avg_flow_lpm"))
+    _veff = e.get("volume_litres_effective")
+    return {
+        "id": e.get("id"), "c": circuit, "ts": e.get("start_ts"),
+        "dur": e.get("duration_seconds"),
+        # What the event counts: the effective volume when there is one.
+        "vol": _veff if _veff is not None else e.get("volume_litres"),
+        "vraw": e.get("volume_litres"),
+        "flow": _flow, "peak": e.get("peak_flow_lpm"),
+        "dp": e.get("pressure_delta_psi"), "pre": e.get("pre_event_pressure_psi"),
+        "shape": e.get("flow_shape") or "unknown",
+        "rshape": e.get("resistance_curve_shape"),
+        "cl": e.get("cluster_id"), "cyc": e.get("cycle_group_id"),
+        "ut": e.get("user_fixture_type") or "",
+        "us": e.get("fixture_label_source") or "",
+        "fdn": e.get("fixture_display_name") or "",
+        "mt": e.get("matched_fixture_type") or "",
+        "via": e.get("matched_via") or "",
+        "sg": e.get("suggested_type") or "",
+        "sgc": e.get("suggested_confidence"),
+        "excl": 1 if e.get("excluded_from_training") else 0,
+        "ntr": 1 if e.get("training_excluded_by_user") else 0,
+        "ucls": 1 if e.get("user_classified") else 0,
+        "ph": 1 if e.get("is_pressure_restoration_phantom") else 0,
+        "xt": 1 if e.get("is_cross_talk") else 0,
+        "dr": 1 if e.get("is_low_flow_dribble") else 0,
+        "dg": 1 if e.get("degraded_supply") else 0,
+        "vem": e.get("volume_estimation_method") or "raw",
+        "mrr": e.get("match_rejection_reason") or "",
+        "zd": 1 if e.get("is_zeroed_duplicate") else 0,
+        "pd": 1 if e.get("is_partial_duplicate") else 0,
+        "cov": e.get("covering") or [],
+        "fl": 1 if e.get("flagged") else 0,
+        "ar": e.get("anomaly_reason") or "",
+        "asc": e.get("anomaly_score"), "at": e.get("anomaly_type") or "",
+        "rv": 1 if e.get("user_reviewed") else 0,
+        "vd": e.get("review_verdict") or "",
+        "emb": e.get("embedded_label") or "",
+        "sig": _sig_small(e.get("flow_signature_json"), peak=True),
+        "psig": _sig_small(e.get("pressure_signature_json"), peak=False),
+        "fsp": e.get("flow_sig_span_s"), "psp": e.get("pressure_sig_span_s"),
+        "sc": _SPARK_SCALE.get(e.get("magnitude_tier"), 0.5),
+        "wf": 1 if e.get("esp_waveform_used") else 0,
+        "tr": e.get("start_trigger") or "",
+        "prop": e.get("propagation_delay_ms"),
+        "corr": e.get("flow_pressure_corr"),
+        "fall": e.get("pump_off_fall_psi_s"),
+        "ss": e.get("signature_source") or "software",
+        "ov": e.get("other_valve_open"),
+        "reg": e.get("registration_est_litres"),
+        "dd": _json_list(e.get("degraded_diagnostic_json")),
+        "lt": e.get("leak_test_id"),
+        "rs": 1 if e.get("id") in review_ids else 0,
+    }
+
+
+def _local_key_mapper(tz):
+    """(key → (local day, local hour)) for get_range_rollup keys, plus
+    the key length to ask for: the UTC hour when the home's offset is a whole
+    number of hours, else the full second so no row is bucketed by the wrong
+    half hour."""
+    from datetime import datetime as _dt, timezone as _tz
+    _now = _dt.now(tz or _tz.utc)
+    _off = _now.utcoffset()
+    whole = _off is None or int(_off.total_seconds()) % 3600 == 0
+    key_len = 13 if whole else 19
+    cache: dict = {}
+
+    def to_local(k: str):
+        hit = cache.get(k)
+        if hit is None:
+            s = k + (":00:00" if key_len == 13 else "")
+            try:
+                d = _dt.fromisoformat(s).replace(tzinfo=_tz.utc).astimezone(
+                    tz or _tz.utc)
+                hit = (d.strftime("%Y-%m-%d"), d.hour)
+            except ValueError:
+                hit = (k[:10], 0)
+            cache[k] = hit
+        return hit
+    return key_len, to_local
+
+
+def _collect_view_sync(
+    db,
+    circuits,
+    date_from: str,
+    date_to: str,
+    filter_param: str,
+    want_events: bool,
+    show_hidden: bool = False,
+    filter_bar_raw: "dict | None" = None,
+    event_limit: int = MAX_EVENT_LIMIT,
+) -> dict:
+    """Everything the History page draws for one date range, as plain data.
+
+    One executor hop: per-day and per-hour totals, the fixture breakdown, the
+    leak-test result of each night, and — for a single day, a filter or a deep
+    link — the enriched event list. ``date_from``/``date_to`` are LOCAL days.
+    """
+    from ..units import load_unit_context
+    from ..event_rules import get_home_timezone
+    from ..review_queue import current_card
+    units = load_unit_context(db)
+    tz = get_home_timezone()
+    lo_utc = local_day_bounds_utc(date_from)[0]
+    hi_utc = local_day_bounds_utc(date_to)[1]
+    single_day = date_from == date_to
+    key_len, to_local = _local_key_mapper(tz)
+
+    # The "hide not-real-use events" preference. One toggle hides EVERY
+    # volume-zeroing verdict; display-only (their volume is already zeroed).
     _profile = get_home_profile(db)
     hide_not_real = bool(_profile and (_profile["hide_pressure_artifact_events"]
                                        or _profile["hide_cross_talk_events"]))
-    # How long a test window would need to be for the IN-WINDOW pump check to
-    # rule (3 × the home's last confirmed recharge period, clamped to the
-    # detector's plausible band). Shown in the "No pump verdict" tooltip so the
-    # bar stops being a mystery — NOT as advice to run longer tests (tests are
-    # deliberately short; see annotate_pump_overnight).
-    _pump_judge_min = None
-    try:
-        _pp = _profile["pump_detect_period_s"] if _profile is not None else None
-        if _pp:
-            from ..pump_regime_math import PUMP_PERIOD_MIN_S, PUMP_PERIOD_MAX_S
-            _pp = min(max(float(_pp), PUMP_PERIOD_MIN_S), PUMP_PERIOD_MAX_S)
-            _pump_judge_min = int(-(-3.0 * _pp // 60.0))   # ceil to minutes
-    except (IndexError, KeyError, TypeError, ValueError):
-        pass
-    # Filter bar: convert the raw display-unit params ONCE (same units for
-    # every circuit) into storage-unit pushdown kwargs.
     bar_filters = _filters_to_storage(
-        filter_bar_raw or {}, _units["vol_factor"], _units["pressure_factor"],
-        _units["flow_factor"])
-    out: list[dict] = []
+        filter_bar_raw or {}, units["vol_factor"], units["pressure_factor"],
+        units["flow_factor"])
+
+    days: dict = {}
+    hours: dict = {}
+    fixtures: dict = {}
+    leak: dict = {}
+    events_out: list = []
+    capped = False
+    hidden_not_real = 0
+
     for circuit_cfg in circuits:
-        if filter_circuit and circuit_cfg.circuit != filter_circuit:
+        cid = circuit_cfg.circuit
+        # ── totals per local day (and hour, for a single day) ──
+        # and where it went, from one pass over the range.
+        hrs = [0.0] * 24
+        for b in get_range_rollup(db, cid, lo_utc, hi_utc, key_len):
+            day, hour = to_local(b["k"])
+            if day < date_from or day > date_to:
+                continue
+            slot = days.setdefault(day, {}).setdefault(cid, [0.0, 0, 0, 0])
+            slot[0] += float(b["vol"] or 0.0)
+            slot[1] += int(b["n"] or 0)
+            slot[2] += int(b["flagged"] or 0)
+            slot[3] += int(b["unrev"] or 0)
+            if single_day:
+                hrs[hour] += float(b["vol"] or 0.0)
+            if b["fn"]:
+                fx = fixtures.setdefault(b["t"] or "other", [0.0, 0])
+                fx[0] += float(b["fv"] or 0.0)
+                fx[1] += int(b["fn"] or 0)
+        if single_day:
+            hours[cid] = hrs
+        # ── leak test of each night: the last try of the local day ──
+        for t in db.execute(
+                "SELECT * FROM leak_test_history WHERE circuit = ? "
+                "AND run_at >= ? AND run_at < ? ORDER BY run_at",
+                (cid, lo_utc, hi_utc)).fetchall():
+            t = dict(t)
+            day = local_day_of(t.get("run_at"), tz)
+            ui = classify_leak_test(t)
+            if not ui["label"]:
+                continue
+            leak.setdefault(day, {})[cid] = {"label": ui["label"],
+                                             "pill": ui["pill"], "id": t["id"]}
+        if not want_events:
             continue
-        # Dashboard links arrive as ?filter=degraded / anomaly /
-        # anomaly_unreviewed (the card's Review link: awaiting triage only, so
-        # it matches the card's count). Pushed into the SQL WHERE, never a
-        # Python post-filter, so the recency limit counts MATCHING rows — a
-        # flagged event older than the newest `limit` rows must not vanish
-        # from the very view meant to surface it. The anomaly views include
-        # volume-zeroed events: an anomaly on a zeroed event must not hide.
+        # ── this week's review picks (the "In this week's review set" note) ──
+        try:
+            _card_ids = [it.event_id for it in current_card(db, cid).items]
+        except Exception:
+            log.debug("review card unavailable for %s", cid, exc_info=True)
+            _card_ids = []
+        # ── events ── Dashboard links arrive as ?filter=degraded / anomaly /
+        # anomaly_unreviewed; Water Use's weekly card as ?filter=review. All are
+        # pushed into the SQL WHERE, so the limit counts MATCHING rows.
         _anomaly_view = filter_param in ("anomaly", "anomaly_unreviewed")
-        # The hide-not-real toggle (hide_not_real above) is likewise pushed into
-        # the SQL WHERE so the recency limit counts VISIBLE rows: during a
-        # pump-cycling storm ~82 of the newest 100 rows were hidden artifacts
-        # and a post-filter starved the page down to ~18 events. Bypassed by the
-        # anomaly views (must-not-vanish), by Note = "Not real use" (the user
-        # asked for exactly those rows) and by ?show_hidden=1 for one render
-        # (presentation-only, viewer-safe).
-        # Water Use's "Label on History" link arrives as ?filter=review&circuit=…
-        # The stored card is read here rather than passing ids in the URL so
-        # the list and the card cannot disagree.
-        _review_ids = None
-        if filter_param == "review":
-            from ..review_queue import current_card
-            _review_ids = [it.event_id for it in
-                           current_card(db, circuit_cfg.circuit).items]
+        _review_ids = _card_ids if filter_param == "review" else None
         _hiding_active = (hide_not_real and not show_hidden and not _anomaly_view
                           and _review_ids is None
                           and bar_filters.get("note_kind") != "not_real")
         events = get_recent_events(
-            db, circuit_cfg.circuit,
-            limit=DEFAULT_EVENT_LIMIT,
-            date_from=date_from or None,
-            date_to=date_to or None,
+            db, cid,
+            limit=event_limit,
+            date_from=date_from, date_to=date_to,
             flagged_only=_anomaly_view,
             degraded_only=(filter_param == "degraded"),
             unreviewed_only=(filter_param == "anomaly_unreviewed"),
@@ -501,373 +824,181 @@ def _collect_circuit_history_sync(
             only_ids=_review_ids,
             **bar_filters,
         )
-        # "N hidden — show them" badge: count the hidden rows within the time
-        # span the visible list covers (oldest displayed row onward), so the
-        # badge keeps meaning "hidden among what you're looking at".
-        hidden_not_real = 0
+        if len(events) >= event_limit:
+            capped = True
         if _hiding_active:
-            hidden_not_real = count_not_real_events(
-                db, circuit_cfg.circuit,
-                date_from=date_from or None,
-                date_to=date_to or None,
-                # Floor the count at the oldest visible row ONLY when the
-                # list was actually truncated. The condition is truncation,
-                # not "is there a date range": if every matching row is on
-                # screen, a hidden row OLDER than the oldest visible one is
-                # still inside what the user asked for, and flooring
-                # undercounts it (a real 12 h window of 27 events whose oldest
-                # is hidden badges 5 instead of 6).
+            hidden_not_real += count_not_real_events(
+                db, cid, date_from=date_from, date_to=date_to,
+                # Floor at the oldest visible row only when the list was cut.
                 since_ts=(events[-1]["start_ts"]
-                          if events and len(events) >= DEFAULT_EVENT_LIMIT
-                          else None),
-            )
-        # Display-time signature upgrade (below): when an event's hi-res
-        # event_waveforms envelope is finer than its stored 32-pt signature,
-        # rebuild a SIGNATURE_POINTS display signature from the per-bin peak
-        # envelope (same normalization + onset anchor as _flow_signature). The
-        # stored flow_signature_json is a cluster feature and is never
-        # rewritten; flow_shape derives from the same upgraded array, so the
-        # word and the sparkline agree.
-        # Overlap-duplicate provenance: link each zeroed wrapper to the kept
-        # event(s) that count its water (overlap_audit) so the modal banner can
-        # show where the "ignored" volume went rather than reading like a loss.
-        # Display-only.
-        _dup_ids = [e["id"] for e in events
-                    if e.get("match_rejection_reason") == "overlap_duplicate"]
-        # The UI keys the duplicate surfaces on the REASON, not the phantom bit
-        # (wrappers do not carry it). Full vs partial matters: a partial wrapper
-        # still holds real water and must not read as zeroed.
-        for e in events:
-            _mrr_dup = e.get("match_rejection_reason") == "overlap_duplicate"
-            _veff = float(e.get("volume_litres_effective") or 0.0)
-            e["is_zeroed_duplicate"] = _mrr_dup and _veff < 0.1
-            e["is_partial_duplicate"] = _mrr_dup and _veff >= 0.1
-        _covering: dict = {}
-        if _dup_ids:
-            _ph = ",".join("?" * len(_dup_ids))
-            # Stale audit rows (events superseded by reprocess or removed by
-            # retention) are SKIPPED — their kept ids point at rows that no
-            # longer exist and would render as blank "covering event" chips
-            # (43 dangling wrappers on the audited DB).
-            for _row in db.execute(
-                    f"SELECT wrapper_event_id, kept_event_ids FROM overlap_audit "
-                    f"WHERE wrapper_event_id IN ({_ph}) "
-                    f"AND stale_reason IS NULL ORDER BY id", _dup_ids
-                    ).fetchall():
-                try:
-                    _kept = json.loads(_row["kept_event_ids"] or "[]")
-                except (ValueError, TypeError):
-                    _kept = []
-                if _kept:   # later audit rows overwrite earlier (last verdict wins)
-                    _covering[_row["wrapper_event_id"]] = _kept
-            _all_kept = sorted({i for ids in _covering.values() for i in ids})
-            _kept_meta: dict = {}
-            if _all_kept:
-                _ph = ",".join("?" * len(_all_kept))
-                for _row in db.execute(
-                        f"SELECT id, start_ts, volume_litres_effective "
-                        f"FROM events WHERE id IN ({_ph})", _all_kept).fetchall():
-                    _kept_meta[_row["id"]] = _row
-            for e in events:
-                _kept = _covering.get(e.get("id"))
-                if not _kept:
-                    continue
-                e["covering_json"] = json.dumps([
-                    {"id": k,
-                     "ts": (_kept_meta[k]["start_ts"] if k in _kept_meta else None),
-                     "vol_l": (round(float(_kept_meta[k]["volume_litres_effective"] or 0.0), 2)
-                               if k in _kept_meta else None)}
-                    for k in _kept])
-        _ids = [e["id"] for e in events if e.get("id")]
-        _envelopes: dict = {}
-        if _ids:
-            _ph = ",".join("?" * len(_ids))
-            for _row in db.execute(
-                    f"SELECT event_id, flow_max_json FROM event_waveforms "
-                    f"WHERE event_id IN ({_ph})", _ids).fetchall():
-                _envelopes[_row["event_id"]] = _row["flow_max_json"]
-        for e in events:
-            try:
-                _sig = json.loads(e.get("flow_signature_json") or "[]")
-            except (ValueError, TypeError):
-                _sig = []
-            if len(_sig) >= SIGNATURE_POINTS:
-                continue
-            _env_json = _envelopes.get(e.get("id"))
-            if not _env_json:
-                continue
-            try:
-                _env = [float(v) for v in json.loads(_env_json)]
-            except (ValueError, TypeError):
-                continue
-            if len(_env) <= len(_sig):
-                continue        # envelope no finer than the stored signature
-            _peak = max(_env)
-            if _peak <= 0:
-                continue
-            if _env[0] > 0:
-                _env = [0.0] + _env     # onset anchor, as in _flow_signature
-            e["flow_signature_json"] = json.dumps([
-                round(min(max(v / _peak, 0.0), 1.0), 4)
-                for v in _wf_resample(_env, SIGNATURE_POINTS)
-            ])
-        # Display-time FLOW-shape label so the History "Shape" word matches the flow
-        # sparkline it sits next to (the stored resistance_curve_shape describes the
-        # ΔP/Q pressure load, which can read "pulsed" over a flat-flow rectangle).
-        # Derived from the same flow_signature_json the sparkline draws.
-        _tier_cuts = cuts_for(db, circuit_cfg.circuit, circuit_cfg.circuit_type)
-        for e in events:
-            try:
-                _sig = json.loads(e.get("flow_signature_json") or "[]")
-            except (ValueError, TypeError):
-                _sig = []
-            e["flow_shape"] = classify_flow_shape(
-                _sig,
-                steady_state_fraction=e.get("steady_state_fraction"),
-                flow_rise_rate=e.get("flow_rise_rate_lpm_s"),
-                flow_fall_rate=e.get("flow_fall_rate_lpm_s"),
-                mid_event_flow_drop=e.get("mid_event_flow_drop_lpm"),
-                peak=e.get("peak_flow_lpm"),
-            )
-            # Size tier for the sparkline's vertical scale, from peak flow. A
-            # ZEROED not-real event's peak is pressure-window noise (246 of them
-            # once rendered medium/large next to "0 gal"), so drop it and let
-            # the effective volume (0 → xs) decide.
-            _tier_vol = (e.get("volume_litres_effective")
-                         if e.get("volume_litres_effective") is not None
-                         else e.get("volume_litres"))
-            _tier_peak = e.get("peak_flow_lpm")
-            if (e.get("volume_litres_effective") is not None
-                    and float(e.get("volume_litres_effective") or 0.0) < 0.1
-                    and (e.get("is_pressure_restoration_phantom")
-                         or e.get("is_cross_talk")
-                         or e.get("is_low_flow_dribble")
-                         or e.get("match_rejection_reason") == "overlap_duplicate")):
-                _tier_peak = None
-            e["magnitude_tier"] = classify_magnitude_tier(
-                peak_flow_lpm=_tier_peak,
-                volume_litres=_tier_vol,
-                peak_cuts_lpm=_tier_cuts,
-            )
-            # Embedded fixtures hidden inside this event (a toilet flushed mid-shower).
-            # Display-only; the parent's volume/label are unchanged. The label is
-            # built here, not by summarize_embedded, so it uses the home's display
-            # units — the raw form ("toilet ×2 (~9 L)") shows litres to gallon homes.
-            try:
-                _emb = json.loads(e.get("embedded_fixtures_json") or "[]")
-            except (ValueError, TypeError):
-                _emb = []
-            e["embedded_label"] = _embedded_display_label(
-                _emb, _units["vol_factor"], _units["vol_unit"]) if _emb else ""
-            # Homeowner-facing anomaly reason for flagged events. Splits the one
-            # internal "flagged" bit into the cases that mean different things
-            # to the user: far more than this fixture uses, a shape unlike
-            # anything on file, an hour the fixture never runs, a big untyped
-            # draw, a flag raised on an ESTIMATED number (pulsing supply — the
-            # number itself may be wrong), and a large draw the phantom guard
-            # kept-but-questioned ('suppression_averted'). Presentation-only.
-            if e.get("flagged"):
-                _at = e.get("anomaly_type") or ""
-                _vem = e.get("volume_estimation_method") or "raw"
-                if "suppression_averted" in _at:
-                    e["anomaly_reason"] = "review_draw"
-                elif _vem == "pulsing_supply_envelope" or e.get("degraded_supply"):
-                    e["anomaly_reason"] = "estimated"
-                elif "high_volume_type" in _at:
-                    e["anomaly_reason"] = "high_usage_type"
-                elif "novel_pattern" in _at:
-                    e["anomaly_reason"] = "novel"
-                elif "odd_hours" in _at:
-                    e["anomaly_reason"] = "odd_time"
-                else:
-                    e["anomaly_reason"] = "high_usage"
-            else:
-                e["anomaly_reason"] = ""
-        leak_tests = get_leak_test_history(db, circuit_cfg.circuit, limit=20)
-        # Verdict resolved server-side so the row badge and the summary tally
-        # read the SAME classification (see classify_leak_test).
-        for _t in leak_tests:
-            _t["ui"] = classify_leak_test(_t)
-            # Transient-dip advisory — see _transient_dip_advice. DISPLAY ONLY:
-            # the verdict, badge and tallies are untouched.
-            _t["transient_note"] = transient_dip_note(_t)
-        annotate_pump_overnight(leak_tests, _nights_by_date, _ha_tz)
-        summaries  = get_daily_summaries(
-            db, circuit_cfg.circuit,
-            date_from=chart_from,
-        )
+                          if events and len(events) >= event_limit else None))
+        _enrich_events(db, circuit_cfg, events, units)
+        _rs = set(_card_ids)
+        events_out.extend(_event_json(e, cid, _rs) for e in events)
 
-        # For YoY: also fetch prior-year summaries (shifted 365 days).
-        prior_summaries = []
-        if chart_range == "yoy" and chart_from:
-            from datetime import date as _date, timedelta as _td
-            prior_from = (_date.fromisoformat(chart_from)
-                          - _td(days=365)).isoformat()
-            prior_to   = (today - _td(days=365)).isoformat()
-            prior_summaries = get_daily_summaries(
-                db, circuit_cfg.circuit,
-                date_from=prior_from,
-                date_to=prior_to,
-            )
+    events_out.sort(key=lambda r: r["ts"] or "", reverse=True)
+    return {
+        "days": days,
+        "hours": hours if single_day else None,
+        "fixtures": sorted(([k, round(v[0], 3), v[1]] for k, v in fixtures.items()),
+                           key=lambda r: -r[1]),
+        "leak": leak,
+        "events": events_out if want_events else None,
+        "capped": capped,
+        "hidden_not_real": hidden_not_real,
+    }
 
-        # Hourly-volume fallback: aggregate to daily for chart when no
-        # summaries exist yet (first-day install).
-        hv_daily: dict = {}
-        if not summaries:
-            # Bucketed in Python, not `date(hour_ts)`: hour_ts is UTC, and the
-            # fallback has to land on the same LOCAL day boundary the real
-            # summaries use, or the first-day chart disagrees with every chart
-            # that follows it.
-            hv_rows = db.execute("""
-                SELECT hour_ts, volume_litres
-                FROM hourly_volume
-                WHERE circuit = ?
-                  AND (? IS NULL OR hour_ts >= ?)
-                ORDER BY hour_ts ASC
-            """, (circuit_cfg.circuit, chart_from, chart_from)).fetchall()
-            for _r in hv_rows:
-                _d = local_day_of(_r["hour_ts"])
-                if _d:
-                    hv_daily[_d] = hv_daily.get(_d, 0.0) + (_r["volume_litres"] or 0.0)
 
-        # Filter-bar slider bounds — per-circuit maxima in DISPLAY units,
-        # ceil'd to whole numbers for stable, friendly tops. The page takes the
-        # max across circuits (one shared bar filters every circuit's list).
-        import math as _math
-        _b = db.execute(
-            "SELECT MAX(duration_seconds) AS d, "
-            "       MAX(COALESCE(pressure_delta_psi, 0)) AS p, "
-            "       MAX(COALESCE(volume_litres_effective, volume_litres, 0)) AS v, "
-            "       MAX(COALESCE(true_avg_flow_lpm, avg_flow_lpm, 0)) AS f "
-            "FROM events WHERE circuit = ?", (circuit_cfg.circuit,)).fetchone()
-        filter_bounds = {
-            "dur_max": max(1, _math.ceil(float(_b["d"] or 0.0) / 60.0)),
-            "dp_max":  max(1, _math.ceil(
-                float(_b["p"] or 0.0) * _units["pressure_factor"])),
-            "vol_max": max(1, _math.ceil(
-                float(_b["v"] or 0.0) * _units["vol_factor"])),
-            "flow_max": max(1, _math.ceil(
-                float(_b["f"] or 0.0) * _units["flow_factor"])),
-        }
+# History opens on one of these; the client remembers the last one per device.
+RANGE_PRESETS = {"today": 1, "7d": 7, "30d": 30, "6m": 183, "1y": 365, "all": None}
+# Old chart-range values from bookmarks and other pages.
+_LEGACY_RANGES = {"monthly": "30d", "yearly": "1y", "yoy": "1y"}
 
-        out.append({
-            "circuit":         circuit_cfg.circuit,
-            "display_name":    circuit_cfg.label,
-            "events":          events,
-            "leak_tests":      leak_tests,
-            "pump_judge_min":  _pump_judge_min,
-            "event_count":     len(events),
-            "hidden_not_real": hidden_not_real,
-            "summaries":       summaries,
-            "prior_summaries": prior_summaries,
-            "hv_daily":        hv_daily,
-            "filter_bounds":   filter_bounds,
-        })
-    return out
+
+def _parse_day(v: str):
+    from datetime import date as _date
+    try:
+        return _date.fromisoformat((v or "").strip()[:10])
+    except ValueError:
+        return None
+
+
+def resolve_history_range(params, today, first_day, deep_link: str = "") -> dict:
+    """The History range from the query string: ``range=`` a preset, or
+    ``from=``/``to=`` local days (custom). Dates are clamped to today and
+    swapped if reversed. A deep link with no range opens on the window its
+    card counts (30 days; the weekly review card, 7)."""
+    from datetime import timedelta as _td
+    d_from, d_to = _parse_day(params.get("from", "")), _parse_day(params.get("to", ""))
+    if d_from or d_to:
+        d_from = d_from or d_to
+        d_to = d_to or today
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        d_to = min(d_to, today)
+        d_from = min(d_from, d_to)
+        preset = ""
+    else:
+        preset = (params.get("range", "") or "").strip()
+        preset = _LEGACY_RANGES.get(preset, preset)
+        if preset not in RANGE_PRESETS:
+            preset = ("7d" if deep_link == "review"
+                      else "30d" if deep_link else "today")
+        n = RANGE_PRESETS[preset]
+        d_to = today
+        d_from = (today - _td(days=n - 1)) if n else (first_day or today)
+    return {"preset": preset, "from": d_from.isoformat(), "to": d_to.isoformat(),
+            "today": today.isoformat(),
+            "first": (first_day or today).isoformat()}
+
+
+# Bare /history: open on the range this device used last (kept in the
+# browser), else Today. A tiny page so the redirect costs no DB work.
+_HISTORY_REOPEN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>History</title>
+<noscript><meta http-equiv="refresh" content="0;url=?range=today"></noscript>
+</head><body><script>
+(function () {
+  var q = '';
+  try { q = localStorage.getItem('wm.history.range') || ''; } catch (e) {}
+  if (!/^(range=(today|7d|30d|6m|1y|all)|from=\\d{4}-\\d\\d-\\d\\d&to=\\d{4}-\\d\\d-\\d\\d)$/.test(q)) q = 'range=today';
+  location.replace(location.pathname.replace(/\\/$/, '') + '?' + q);
+})();
+</script></body></html>"""
+
+
+def _parse_view_request(request: Request, cfg, today, first_day) -> dict:
+    """Query string → everything _collect_view_sync and the page need."""
+    qp = request.query_params
+    filter_param = qp.get("filter", "").strip().lower()
+    all_circuits = [c.circuit for c in cfg.circuits]
+    shown = {resolve_circuit(v.strip()) for v in qp.getlist("circuit") if v.strip()}
+    shown &= set(all_circuits)
+    if not shown:
+        shown = set(all_circuits)
+    rng = resolve_history_range(qp, today, first_day, filter_param)
+    filter_bar_raw = {k: qp.get(k, "").strip() for k in FILTER_BAR_PARAMS}
+    want_events = (rng["from"] == rng["to"] or bool(filter_param)
+                   or any(filter_bar_raw.values()))
+    return {
+        "range": rng,
+        "filter_param": filter_param,
+        "shown": [c for c in all_circuits if c in shown],
+        "show_hidden": qp.get("show_hidden", "") == "1",
+        "filter_bar": filter_bar_raw,
+        "want_events": want_events,
+        "event_limit": coerce_int(qp.get("limit"), 1, MAX_EVENT_LIMIT,
+                                  MAX_EVENT_LIMIT),
+    }
+
+
+def _first_event_day_sync(db, tz) -> "str | None":
+    row = db.execute("SELECT MIN(start_ts) AS m FROM events").fetchone()
+    return local_day_of(row["m"], tz) if row and row["m"] else None
+
+
+async def _history_view(request: Request) -> tuple:
+    """(parsed request, view data) for the page and its JSON twin."""
+    from datetime import datetime as _dt, timezone as _tz
+    from ..event_rules import get_home_timezone
+    orch = _orch(request)
+    cfg = orch._cfg
+    tz = get_home_timezone()
+    today = _dt.now(tz or _tz.utc).date()
+    first = await run_db(_first_event_day_sync, orch.db, tz)
+    req = _parse_view_request(request, cfg, today, _parse_day(first or ""))
+    view = await run_db(
+        _collect_view_sync, orch.db,
+        [c for c in cfg.circuits if c.circuit in req["shown"]],
+        req["range"]["from"], req["range"]["to"],
+        req["filter_param"], req["want_events"], req["show_hidden"],
+        req["filter_bar"], req["event_limit"])
+    view["range"] = req["range"]
+    view["circuits"] = [{"id": c.circuit, "name": c.label} for c in cfg.circuits]
+    view["shown"] = req["shown"]
+    view["filter"] = req["filter_param"]
+    view["filter_bar"] = req["filter_bar"]
+    view["show_hidden"] = req["show_hidden"]
+    view["limit"] = req["event_limit"]
+    return req, view
 
 
 async def _history_page(request: Request):
+    if not request.query_params:
+        return HTMLResponse(_HISTORY_REOPEN_HTML)
+    req, view = await _history_view(request)
     orch = _orch(request)
-    cfg  = orch._cfg
-
-    date_from   = request.query_params.get("from", "").strip()
-    date_to     = request.query_params.get("to",   "").strip()
-    chart_range = request.query_params.get("range", "30d")
-    # Optional filters surfaced by the Dashboard "Degraded supply" banner
-    # link. `filter=degraded` restricts the per-circuit events list to
-    # degraded-supply rows; `circuit=...` further scopes to one circuit.
-    filter_param  = request.query_params.get("filter",  "").strip().lower()
-    filter_circuit = resolve_circuit(request.query_params.get("circuit", "").strip())
-    # "N hidden — show them" escape hatch for the Settings hide toggle.
-    show_hidden = request.query_params.get("show_hidden", "") == "1"
-    # Filter bar — raw display-unit values; validated/converted in the sync
-    # collector (_filters_to_storage). Kept raw here for the form echo.
-    filter_bar_raw = {k: request.query_params.get(k, "").strip()
-                      for k in FILTER_BAR_PARAMS}
-    filters_active = any(filter_bar_raw.values())
-    # Canonical query-string fragment ("&dur_min=2&fixture=toilet…") appended to
-    # self-links that must preserve the active filters (show-hidden link etc.).
-    from urllib.parse import urlencode
-    filter_qs = urlencode({k: v for k, v in filter_bar_raw.items() if v})
-    filter_qs = ("&" + filter_qs) if filter_qs else ""
-    # 30d | 6m | 1y | all | monthly | yearly | yoy
-    using_range = bool(date_from or date_to)
-
-    from datetime import datetime as _dt, timedelta as td, timezone as _tz
-    # The home's today, not the container's. daily_summary rows are keyed on the
-    # local day, so a UTC-derived window edge would clip or pad the chart by a
-    # day for the six hours either side of local midnight.
-    from ..event_rules import get_home_timezone
-    today = _dt.now(get_home_timezone() or _tz.utc).date()
-    chart_from_map = {
-        "30d":    (today - td(days=30)).isoformat(),
-        "6m":     (today - td(days=183)).isoformat(),
-        "1y":     (today - td(days=365)).isoformat(),
-        "all":    None,
-        "monthly": today.replace(day=1).isoformat(),
-        "yearly":  today.replace(month=1, day=1).isoformat(),
-        "yoy":    (today - td(days=730)).isoformat(),
-    }
-    chart_from = chart_from_map.get(chart_range, chart_from_map["30d"])
-
-    # All per-circuit DB work (recent events with full columns, leak test
-    # history, daily summaries, optional YoY summaries, hourly volume fallback)
-    # runs in a single thread-pool hop rather than blocking the event loop per
-    # query — on a 2-circuit deployment with a year of events, the difference
-    # between a ~150 ms dashboard-fight and a clean async hand-off.
-    circuit_history = await run_db(
-        _collect_circuit_history_sync,
-        orch.db,
-        list(cfg.circuits),
-        date_from, date_to, chart_range, chart_from,
-        filter_param, filter_circuit,
-        today,
-        show_hidden,
-        filter_bar_raw,
-    )
-
     # Every selectable type, flagged by the fixture checklist: a type the home
-    # says it lacks is rendered but not pickable (disabled + hidden), so a
-    # label already stored as one still shows in the modal's select.
+    # says it lacks is rendered but not pickable, so a label already stored as
+    # one still shows.
     absent = await run_db(get_absent_fixture_types, orch.db)
     fixture_type_options = [
         {"value": k, "label": FIXTURE_TYPE_LABELS.get(k, k.replace("_", " ").title()),
          "present": k not in absent}
         for k in user_selectable_types()
     ]
-
-    # One shared filter bar drives every circuit's list → slider tops are the
-    # max across circuits (each ch carries its own per-circuit bounds).
-    filter_bounds = {
-        "dur_max": max((ch["filter_bounds"]["dur_max"]
-                        for ch in circuit_history), default=1),
-        "dp_max":  max((ch["filter_bounds"]["dp_max"]
-                        for ch in circuit_history), default=1),
-        "vol_max": max((ch["filter_bounds"]["vol_max"]
-                        for ch in circuit_history), default=1),
-        "flow_max": max((ch["filter_bounds"]["flow_max"]
-                         for ch in circuit_history), default=1),
-    }
-
     return _tmpl(request).TemplateResponse("history.html", {
         "request":              request,
-        "circuit_history":      circuit_history,
         "page":                 "history",
-        "date_from":            date_from,
-        "date_to":              date_to,
-        "using_range":          using_range,
-        "default_limit":        DEFAULT_EVENT_LIMIT,
-        "chart_range":          chart_range,
+        "view":                 view,
         "fixture_type_options": fixture_type_options,
         "fixture_type_labels":  FIXTURE_TYPE_LABELS,
-        "filter_param":         filter_param,
-        "filter_circuit":       filter_circuit,
-        "show_hidden":          show_hidden,
-        "filter_bar":           filter_bar_raw,
-        "filters_active":       filters_active,
-        "filter_qs":            filter_qs,
-        "filter_bounds":        filter_bounds,
+        "filter_bar":           req["filter_bar"],
+        "filter_param":         req["filter_param"],
+        "max_limit":            MAX_EVENT_LIMIT,
     })
+
+
+@router.get("/api/view")
+async def history_view_api(request: Request):
+    """The page's data for the same query string, so the page can redraw after
+    a save without reloading (labels propagate to cycle siblings, verdicts
+    move)."""
+    gated = startup_gate(request, "history", "History", "/history")
+    if gated is not None:
+        return JSONResponse({"error": "starting"}, status_code=503)
+    _req, view = await _history_view(request)
+    return JSONResponse(view)
 
 
 @router.get("/api/event/{event_id}/waveform")
@@ -1367,7 +1498,7 @@ async def dismiss_leak_test(test_id: int, request: Request):
                             status_code=404)
     log.info("leak test %d %s by user", test_id,
              "dismissed" if new_val else "un-dismissed")
-    return ingress_redirect(request, "/history")
+    return ingress_redirect(request, "/device")
 
 
 # Plain-language text for each reprocess._probe_refusal reason. Every one of
