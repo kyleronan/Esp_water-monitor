@@ -5,7 +5,7 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev72 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
+dev1–dev73 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
@@ -546,6 +546,15 @@ makes the add-on survive that.
   of reading "Stopped manually"; a retry still owed that night is kept, and no
   second test is planned for the same day; Abort after a test has ended no
   longer drops its alert; **Run now** twice starts one test (migration 20260915).
+- **Fewer stray leak tests** — water used after a pass or a stop no longer
+  brings the test back 15 minutes later; "water in use" deferrals count toward
+  the night's three tries; **Run now** never moves the schedule; a test is kept
+  clear of the softener regeneration for its whole length, also across
+  midnight; saving the schedule plans the next run, so switching it on no
+  longer starts a test within a minute; a test that never closed the valve no
+  longer hides the next small draw as its refill. When every try is stopped by
+  a sudden pressure drop with almost no water through the meter two runs in a
+  row, the notice suggests a toilet refilling on its own (worn flapper).
 - **A draw during a leak test is no longer reported as a leak** — when pressure
   holds steady and then drops all at once, a fixture opened. The test shows as
   "Aborted — water in use" and a scheduled one tries again 15 minutes later, up

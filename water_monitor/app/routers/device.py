@@ -495,6 +495,14 @@ async def leaktest_schedule(circuit: str, request: Request):
         notify_on_pass=form.get("notify_on_pass") == "on",
         notify_on_fail=form.get("notify_on_fail") == "on",
     )
+    # A stale next run would fire within a minute of switching the schedule on.
+    sched = orch.leak_test_scheduler
+    if sched is not None and form.get("enabled") == "on":
+        try:
+            await sched.restore_next_run(
+                circuit, await run_db(get_leak_test_schedule, orch.db, circuit))
+        except Exception as e:
+            log.warning("[%s] next leak-test run not recomputed: %s", circuit, e)
     if form.get("next") == "settings":
         return ingress_redirect(request, f"/settings#circuit-{circuit}/alerts")
     return ingress_redirect(request, "/device")

@@ -105,6 +105,16 @@ MIN_RUN_GAP = timedelta(hours=18)
 DRAW_HELD_THEN_DROP = "held_then_drop"
 DRAW_VERDICTS = ("demand", DRAW_HELD_THEN_DROP)
 
+# A toilet that refills on its own (worn flapper) stops every try the way a
+# draw does, with almost nothing back through the meter. After this many
+# scheduled runs in a row like that, the night's notice says so.
+PHANTOM_NIGHTS: int = 2
+PHANTOM_MESSAGE = (
+    "Leak tests were stopped by a sudden pressure drop on every try, {n} runs "
+    "in a row, with almost no water through the meter afterwards. A toilet "
+    "that refills without being flushed (a worn flapper) looks like this: "
+    "check the toilets.")
+
 # Post-restore watch (the reopen-slug backstop). Once the valve reopens,
 # anything drawn during the test has to come back through the meter. The window
 # and the demand bar are imported from leak_test_refill, which owns them: the
@@ -123,6 +133,20 @@ DEFAULT_COMPLIANCE_ML_PSI: float = 9.5
 # softener detector — a generous fixed window is safer than per-run precision.
 _SOFTENER_REGEN_LEAD_MIN: int = 20
 _SOFTENER_REGEN_WINDOW_MIN: int = 210
+# Minutes a try keeps the valve shut, when the configured duration is unknown.
+_DEFAULT_SPAN_MIN: float = 35.0
+
+
+def _blackout_end(window, start_min: float, span_min: float) -> Optional[int]:
+    """Minutes after midnight when the blackout a try starting at
+    ``start_min`` would run into ends (past 1440 = tomorrow, negative never),
+    or None when the try stays clear. Covers a window either side of midnight.
+    """
+    lo, hi = window
+    for d in (-1440, 0, 1440):
+        if start_min < hi + d and start_min + span_min > lo + d:
+            return hi + d
+    return None
 
 
 class SoftenerBlackoutUnknown(RuntimeError):
@@ -193,10 +217,8 @@ def learn_quiet_hour(db, circuit: str, ha_tz,
         return (n, avg, hr)
 
     def _blacked(hr: int) -> bool:
-        if blackout_min is None:
-            return False
-        lo, hi = blackout_min
-        return hr * 60 < hi and (hr + 1) * 60 > lo   # hour overlaps [lo, hi)
+        return (blackout_min is not None
+                and _blackout_end(blackout_min, hr * 60, 60) is not None)
 
     allowed = [hr for hr in range(24) if not _blacked(hr)]
     global_min_hr = min(allowed or list(range(24)), key=score)
@@ -303,6 +325,12 @@ class LeakTestScheduler:
             minutes = 30.0
         return 60 + minutes * 60 + POST_RESTORE_WATCH_S + 15
 
+    async def _span_min(self, circuit: str) -> float:
+        try:
+            return await self._test_span_s(self._cfg.get_circuit(circuit)) / 60
+        except Exception:
+            return _DEFAULT_SPAN_MIN
+
     async def _await_humidifier_gap(self, circuit_cfg: Any,
                                     window_end: datetime) -> Optional[str]:
         """Wait for a humidifier gap long enough for a try. None = start now
@@ -408,8 +436,9 @@ class LeakTestScheduler:
                      retry_json=self._retry_json(circuit, at))
 
     async def restore_next_run(self, circuit: str, schedule: Any) -> None:
-        """Boot: keep a run that is still owed, otherwise recompute the next
-        one — never a second one on top of a test that already ran."""
+        """Boot or a schedule save: keep a run that is still owed, otherwise
+        recompute the next one — never a second one on top of a test that
+        already ran."""
         try:
             state = json.loads(_row_get(schedule, "retry_json") or "null") or {}
         except ValueError:
@@ -530,8 +559,8 @@ class LeakTestScheduler:
         blackout for ``circuit`` on ``at``'s day (default today), or None when no
         softener is configured here.
         Hard-gated: ``has_water_softener`` AND this is the softener's circuit.
-        Window = ``[regen_start − lead, regen_start + window]``; callers test a
-        local minute m with ``lo <= m < hi`` (no-wrap — regen is overnight)."""
+        Window = ``[regen_start − lead, regen_start + window]``, which can run
+        past either midnight; callers test a try with ``_blackout_end``."""
         try:
             from .event_rules import get_home_timezone, softener_regen_local_minutes
             prof = get_home_profile(self._db)
@@ -542,7 +571,7 @@ class LeakTestScheduler:
                 prof, get_home_timezone() or self._ha_tz, at)
             if start is None:
                 return None
-            return (max(0, start - _SOFTENER_REGEN_LEAD_MIN),
+            return (start - _SOFTENER_REGEN_LEAD_MIN,
                     start + _SOFTENER_REGEN_WINDOW_MIN)
         except Exception as e:
             # Deliberately NOT `return None`. None means "no softener here" and
@@ -551,10 +580,12 @@ class LeakTestScheduler:
             log.warning("[%s] softener blackout lookup failed: %s", circuit, e)
             raise SoftenerBlackoutUnknown(str(e)) from e
 
-    def _push_past_softener_blackout(self, candidate, circuit: str):
-        """If ``candidate`` (local, tz-aware) lands in the softener regen
-        blackout, move it to just after the window the same day; no-op otherwise.
-        This keeps the scheduler from ever PLANNING a test inside the regen."""
+    def _push_past_softener_blackout(self, candidate, circuit: str,
+                                     span_min: float = _DEFAULT_SPAN_MIN):
+        """If a try starting at ``candidate`` (local, tz-aware) and lasting
+        ``span_min`` would meet the softener regen blackout, move it to just
+        after the window; no-op otherwise. This keeps the scheduler from ever
+        PLANNING a test inside the regen."""
         try:
             window = self._softener_blackout_min(circuit, candidate)
         except SoftenerBlackoutUnknown:
@@ -566,12 +597,12 @@ class LeakTestScheduler:
             return candidate
         if window is None:
             return candidate
-        lo, hi = window
-        cand_min = candidate.hour * 60 + candidate.minute
-        if lo <= cand_min < hi:
-            midnight = candidate.replace(hour=0, minute=0, second=0, microsecond=0)
-            return midnight + timedelta(minutes=hi)
-        return candidate
+        end = _blackout_end(window, candidate.hour * 60 + candidate.minute,
+                            span_min)
+        if end is None:
+            return candidate
+        midnight = candidate.replace(hour=0, minute=0, second=0, microsecond=0)
+        return midnight + timedelta(minutes=end)
 
     def is_running(self, circuit: str) -> bool:
         return self._running_tests.get(circuit, False)
@@ -692,7 +723,9 @@ class LeakTestScheduler:
 
     async def _plan_retry(self, circuit: str, run_at: datetime,
                           demand: bool, leak: bool,
-                          humidifier: bool = False) -> Optional[datetime]:
+                          humidifier: bool = False,
+                          delay_min: int = RETRY_INTERRUPTED_MIN
+                          ) -> Optional[datetime]:
         """Move the next run closer when this scheduled test settled nothing.
 
         ``demand`` = a draw interrupted it: try again, up to MAX_TRIES. ``leak``
@@ -710,10 +743,11 @@ class LeakTestScheduler:
             self._tries.pop(circuit, None)
             await self._remember(circuit, retry_json=None)
             return None
-        candidate = (datetime.now(timezone.utc)
-                     + timedelta(minutes=RETRY_INTERRUPTED_MIN))
+        candidate = (datetime.now(timezone.utc) + timedelta(minutes=delay_min))
+        span = await self._span_min(circuit)
         retry_at = (await run_db(self._push_past_softener_blackout,
-                                 candidate.astimezone(self._ha_tz), circuit)
+                                 candidate.astimezone(self._ha_tz), circuit,
+                                 span)
                     ).astimezone(timezone.utc)
         self._tries[circuit] = (first, tries, leak_seen or leak)
         await self._run_again_at(circuit, retry_at)
@@ -759,7 +793,8 @@ class LeakTestScheduler:
         # _compute_next_run reaches the DB through _push_past_softener_blackout,
         # so it takes the DB hop too.
         next_run = await run_db(self._compute_next_run, schedule,
-                                after_trigger=after_trigger, last_run=last_run)
+                                after_trigger=after_trigger, last_run=last_run,
+                                span_min=await self._span_min(circuit))
         if next_run:
             await run_db(upsert_leak_test_schedule, self._db, circuit,
                          next_run_at=next_run.isoformat())
@@ -851,22 +886,27 @@ class LeakTestScheduler:
         _blackout = _pre["blackout"]
         if _blackout is not None:
             _now_local = run_at.astimezone(self._ha_tz)
-            _m = _now_local.hour * 60 + _now_local.minute
-            if _blackout[0] <= _m < _blackout[1]:
+            # The whole try must stay clear, not just its first minute.
+            _end = _blackout_end(_blackout,
+                                 _now_local.hour * 60 + _now_local.minute,
+                                 await self._span_min(circuit))
+            if _end is not None:
                 log.info("[%s] leak test deferred — water softener regenerating",
                          circuit)
                 result = "Not run — water softener regenerating (deferred)"
                 await self._store_result(circuit, run_at, triggered_by, result,
                                          None, None, None, None)
-                try:
-                    _midnight = _now_local.replace(hour=0, minute=0, second=0,
-                                                   microsecond=0)
-                    _next = (_midnight + timedelta(minutes=_blackout[1])
-                             ).astimezone(timezone.utc)
-                    await self._run_again_at(circuit, _next)
-                except Exception as _ex:
-                    log.warning("[%s] could not reschedule deferred test: %s",
-                                circuit, _ex)
+                # Only the schedule's own run moves; "Run now" just says why.
+                if triggered_by == "scheduled":
+                    try:
+                        _midnight = _now_local.replace(hour=0, minute=0,
+                                                       second=0, microsecond=0)
+                        await self._run_again_at(
+                            circuit, (_midnight + timedelta(minutes=_end)
+                                      ).astimezone(timezone.utc))
+                    except Exception as _ex:
+                        log.warning("[%s] could not reschedule deferred test: "
+                                    "%s", circuit, _ex)
                 return {"result": result, "skipped": True}
 
         # --- Humidifier: held for this try, released once it is over ---
@@ -939,18 +979,20 @@ class LeakTestScheduler:
         # --- Pre-check: water already running ---
         # The firmware refuses too (result 11), but checking here avoids
         # driving the valve at all and lets us reschedule instead of burning
-        # the slot. Reuses the softener-blackout defer shape.
+        # the slot. A scheduled run tries again later, as one of its MAX_TRIES.
         if await self._flow_is_live(circuit_cfg):
             log.info("[%s] leak test deferred — water is in use", circuit)
             result = "Not run — water in use"
             await self._store_result(circuit, run_at, triggered_by, result,
                                      None, None, None, None)
-            try:
-                await self._run_again_at(
-                    circuit, run_at + timedelta(minutes=RETRY_AFTER_DEMAND_MIN))
-            except Exception as _ex:
-                log.warning("[%s] could not reschedule deferred test: %s",
-                            circuit, _ex)
+            if triggered_by == "scheduled":
+                try:
+                    await self._plan_retry(circuit, run_at, demand=True,
+                                           leak=False,
+                                           delay_min=RETRY_AFTER_DEMAND_MIN)
+                except Exception as _ex:
+                    log.warning("[%s] could not reschedule deferred test: %s",
+                                circuit, _ex)
             return result, None
 
         # --- Pre-close pressure: context only ---
@@ -1337,7 +1379,10 @@ class LeakTestScheduler:
         except Exception as e:
             log.warning("[%s] refill tagging failed (non-fatal): %s", circuit, e)
 
-        demand = (final_result in DEMAND_RESULTS) or (draw_verdict in DRAW_VERDICTS)
+        # The draw verdict only explains a failure: water used after a pass or
+        # a stop is no reason to test again.
+        demand = (final_result in DEMAND_RESULTS
+                  or (failed and draw_verdict in DRAW_VERDICTS))
         effective_result = (
             "Aborted — water in use during test" if demand and failed
             else final_result
@@ -1370,10 +1415,20 @@ class LeakTestScheduler:
                 # measured demand, not the plumbing. Silent while a retry is
                 # coming: that one will report.
                 if retry_at is None:
+                    phantom = False
+                    if triggered_by == "scheduled":
+                        try:
+                            phantom = await run_db(self._phantom_runs_sync,
+                                                   circuit, run_at)
+                        except Exception as e:
+                            log.warning("[%s] phantom-flush check failed: %s",
+                                        circuit, e)
                     await am.fire(
                         circuit, "leak_test",
                         title=f"Water Monitor — Leak test ({name})",
-                        message=(f"{effective_result}. Water was being used, so the "
+                        message=(PHANTOM_MESSAGE.format(n=PHANTOM_NIGHTS)
+                                 if phantom else
+                                 f"{effective_result}. Water was being used, so the "
                                  "test could not measure the line. It will run "
                                  "again on schedule."),
                         notification_id=f"water_leak_test_result_{circuit}",
@@ -1397,6 +1452,45 @@ class LeakTestScheduler:
 
         await self._remember(circuit, active_test_json=None)
         return effective_result, retry_at
+
+    def _phantom_runs_sync(self, circuit: str, run_at: datetime) -> bool:
+        """True when each of the last PHANTOM_NIGHTS scheduled runs (tries
+        less than _TRIES_EXPIRE apart) was stopped on every try that closed
+        the valve by a sudden drop with < 1 L back through the meter, and the
+        humidifier ran in none of them."""
+        rows = self._db.execute(
+            "SELECT run_at, result, draw_verdict, humidifier_ran "
+            "FROM leak_test_history WHERE circuit = ? "
+            "AND triggered_by = 'scheduled' AND run_at <= ? AND run_at >= ? "
+            "ORDER BY run_at DESC",
+            (circuit, run_at.isoformat(),
+             (run_at - timedelta(days=60)).isoformat())).fetchall()
+        runs, last = [], None
+        for r in rows:
+            at = _parse_ts(r["run_at"])
+            if at is None:
+                continue
+            if last is None or last - at > _TRIES_EXPIRE:
+                if len(runs) == PHANTOM_NIGHTS:
+                    break
+                runs.append([])
+            runs[-1].append(r)
+            last = at
+
+        def stopped(r) -> bool:
+            if _row_get(r, "humidifier_ran"):
+                return False
+            if r["result"].startswith("Failed"):
+                return r["draw_verdict"] == DRAW_HELD_THEN_DROP
+            return (r["result"] == "Aborted — demand detected (sudden pressure "
+                                   "drop)" and r["draw_verdict"] == "clean")
+
+        def phantom(run) -> bool:
+            closed = [r for r in run if not (r["result"] or "Not run"
+                                             ).startswith("Not run")]
+            return bool(closed) and all(stopped(r) for r in closed)
+
+        return len(runs) == PHANTOM_NIGHTS and all(phantom(r) for r in runs)
 
     async def _read_float(self, entity_id: str) -> Optional[float]:
         """Read one HA entity as a float. None for an unset role, a missing
@@ -1656,6 +1750,7 @@ class LeakTestScheduler:
     def _compute_next_run(
         self, schedule: Any, now: Optional[datetime] = None,
         *, after_trigger: bool = False, last_run: Optional[datetime] = None,
+        span_min: float = _DEFAULT_SPAN_MIN,
     ) -> Optional[datetime]:
         """Next scheduled run, in UTC.
 
@@ -1689,7 +1784,8 @@ class LeakTestScheduler:
             # and the pushed time must keep today's test, not skip the day.
             def _pushed(days: int):
                 return self._push_past_softener_blackout(
-                    today + timedelta(days=days), _row_get(schedule, "circuit"))
+                    today + timedelta(days=days), _row_get(schedule, "circuit"),
+                    span_min)
 
             days = 0
             candidate = _pushed(days)
@@ -1730,7 +1826,7 @@ class LeakTestScheduler:
                         week_of_month, run_hour, run_minute, self._ha_tz)
 
         candidate = self._push_past_softener_blackout(
-            candidate, _row_get(schedule, "circuit"))
+            candidate, _row_get(schedule, "circuit"), span_min)
         return candidate.astimezone(timezone.utc)
 
     async def _store_result(
