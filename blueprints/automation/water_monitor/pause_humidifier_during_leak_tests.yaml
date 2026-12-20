@@ -1,0 +1,149 @@
+blueprint:
+  name: Pause a humidifier during Water Monitor leak tests
+  description: >-
+    Water Monitor turns on its leak test hold sensor 20 seconds before a leak
+    test closes the valve, and off 2 minutes after the valve reopens, however
+    the test ended (never longer than 45 minutes). This automation pauses the
+    humidifier while the hold is on and starts it again afterwards. A
+    humidifier that was already off (or already blocked) is left alone.
+
+
+    Before you start: in Water Monitor Settings choose "Hold signal for an
+    automation", and create a Toggle helper (Settings → Devices & services →
+    Helpers → Create helper → Toggle) for this automation to remember that it
+    paused the humidifier.
+
+
+    Safety: every 15 minutes, and 2 minutes after Home Assistant starts, it
+    starts the humidifier again if it paused it and the hold has ended, or has
+    been on or missing for more than 45 minutes. It keeps trying until the
+    humidifier is available and has switched, so a restart or a plug that was
+    offline never leaves the humidifier off.
+
+
+    If another automation also switches this humidifier or its relay, turn that
+    one off or add the hold sensor to it instead; two automations switching the
+    same thing undo each other.
+  domain: automation
+  author: Water Monitor
+  homeassistant:
+    min_version: "2024.10.0"
+  source_url: https://github.com/kyleronan/Esp_water-monitor/blob/main/blueprints/automation/water_monitor/pause_humidifier_during_leak_tests.yaml
+  input:
+    hold_sensor:
+      name: Leak test hold sensor
+      description: Posted by Water Monitor while a leak test needs the water still.
+      default: binary_sensor.water_monitor_leak_test_hold
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+    humidifier:
+      name: Humidifier, smart plug or relay
+      selector:
+        entity:
+          filter:
+            - domain:
+                - humidifier
+                - switch
+                - input_boolean
+    on_pauses:
+      name: Turning it on pauses the humidifier
+      description: >-
+        Tick this for a relay wired to block the humidifier (on = blocked).
+        Leave it off for a humidifier or a smart plug.
+      default: false
+      selector:
+        boolean: {}
+    remember:
+      name: Paused-for-test helper
+      description: >-
+        A Toggle helper only this automation uses. It is on while this
+        automation has the humidifier paused, and survives a restart.
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+
+mode: queued
+max_exceeded: silent
+
+variables:
+  hold: !input hold_sensor
+  target: !input humidifier
+  remember: !input remember
+  on_pauses: !input on_pauses
+  paused_state: "{{ 'on' if on_pauses else 'off' }}"
+
+triggers:
+  - trigger: state
+    entity_id: !input hold_sensor
+    to: "on"
+    id: pause
+  - trigger: state
+    entity_id: !input hold_sensor
+    from: "on"
+    id: check
+  - trigger: state
+    entity_id: !input hold_sensor
+    to: "on"
+    for:
+      minutes: 45
+    id: check
+  - trigger: homeassistant
+    event: start
+    id: ha_start
+  - trigger: time_pattern
+    minutes: "/15"
+    id: check
+
+actions:
+  # After a restart Water Monitor posts the hold again within a minute.
+  - if:
+      - condition: trigger
+        id: ha_start
+    then:
+      - delay:
+          minutes: 2
+  - choose:
+      - alias: Pause it, if it is not already paused
+        conditions:
+          - condition: trigger
+            id:
+              - pause
+              - ha_start
+          - condition: template
+            value_template: >-
+              {{ is_state(hold, 'on') and states(target) in ['on', 'off']
+                 and not is_state(target, paused_state) }}
+        sequence:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: "{{ remember }}"
+          - action: "homeassistant.turn_{{ paused_state }}"
+            target:
+              entity_id: "{{ target }}"
+      - alias: Start it again once the hold is over (or stuck)
+        conditions:
+          - condition: template
+            value_template: >-
+              {# Missing (Home Assistant restarted and Water Monitor has not
+                 posted it again) is not over: a test may still be running. #}
+              {% set since = expand(hold if is_state(hold, 'on') else remember)
+                             | map(attribute='last_changed') | first
+                             | default(now()) %}
+              {{ is_state(remember, 'on') and states(target) in ['on', 'off']
+                 and (is_state(hold, 'off')
+                      or now() - since > timedelta(minutes=45)) }}
+        sequence:
+          - action: "homeassistant.turn_{{ 'off' if on_pauses else 'on' }}"
+            target:
+              entity_id: "{{ target }}"
+          # Forget it only once it has really switched; else the next check retries.
+          - wait_template: "{{ states(target) in ['on', 'off'] and not is_state(target, paused_state) }}"
+            timeout:
+              minutes: 1
+            continue_on_timeout: false
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ remember }}"

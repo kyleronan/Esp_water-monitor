@@ -1196,68 +1196,53 @@
         </form>
       </div>
 
-      {#- Humidifier: turned off for each leak test (control) and/or watched
-          for when it runs (sensor). The lists come from HA; with HA away
-          they are empty and a text box stands in. #}
+      {#- Humidifier: the add-on never switches it. Leak tests turn on a hold
+          sensor and an HA automation pauses the humidifier; a running sensor
+          explains a test. The list comes from HA; with HA away a text box
+          stands in. #}
       {% set _hp = pickers.humidifier %}
       <div class="sett-card" id="sett-humidifier">
         <h3 class="sett-card-title">Humidifier</h3>
         <p class="sett-card-desc">A humidifier that fills during a leak test makes
-          the test stop early or fail. If Home Assistant can switch it, the monitor
-          turns it off for each test and back on afterwards. If Home Assistant only
-          knows when it runs, the monitor notes that on the test. A failed test
-          stays failed either way.</p>
+          the test stop early or fail. The monitor can time tests around it, or
+          tell a Home Assistant automation when to pause it, and it notes on each
+          test whether it was running. A failed test stays failed either way.</p>
         <form method="post" action="{{ ingress_path }}/settings/humidifier/update">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <div class="sett-form-grid" style="margin-bottom:14px">
-            <div class="sett-form-group">
-              <label for="sett_humidifier_entity">Humidifier or its smart plug</label>
-              {% if _hp.control %}
-              <select id="sett_humidifier_entity" name="humidifier_entity">
-                <option value="">None</option>
-                {% if profile.humidifier_entity and profile.humidifier_entity not in (_hp.control | map(attribute='entity_id') | list) %}
-                <option value="{{ profile.humidifier_entity }}" selected>{{ profile.humidifier_entity }}</option>
-                {% endif %}
-                {% for e in _hp.control %}
-                <option value="{{ e.entity_id }}" {% if e.entity_id == profile.humidifier_entity %}selected{% endif %}>{{ e.name }} ({{ e.entity_id }})</option>
-                {% endfor %}
-              </select>
-              {% else %}
-              <input type="text" id="sett_humidifier_entity" name="humidifier_entity"
-                     value="{{ profile.humidifier_entity or '' }}" placeholder="humidifier.living_room">
-              {% endif %}
-            </div>
-            <div class="sett-form-group">
-              <label for="sett_humidifier_circuit">Humidifier circuit</label>
-              <select id="sett_humidifier_circuit" name="humidifier_circuit">
-                {% for c in circuits %}
-                <option value="{{ c.circuit }}"
-                  {% if profile.humidifier_circuit == c.circuit
-                        or (not profile.humidifier_circuit and loop.first) %}selected{% endif %}>
-                  {{ c.display_name }}
-                </option>
-                {% endfor %}
-              </select>
-            </div>
-          </div>
-          <div class="sett-toggle-row" style="margin-bottom:14px">
-            <div>
-              <span class="sett-toggle-label">Turn it off during leak tests</span>
-              <span class="sett-toggle-desc">Turned back on after each test, also
-                one that stops early. If the add-on restarts mid-test, it turns the
-                humidifier back on when it starts, and never leaves it off longer
-                than 45 minutes.</span>
-            </div>
-            <label class="toggle">
-              <input type="checkbox" name="humidifier_pause_for_tests" value="1"
-                     {% if profile.humidifier_pause_for_tests %}checked{% endif %}>
-              <span class="toggle-slider"></span>
+          <fieldset class="sett-hum-mode" style="border:0;padding:0;margin:0 0 14px">
+            <legend class="sett-toggle-label" style="padding:0;margin-bottom:6px">During leak tests</legend>
+            <label class="sett-hum-choice" style="display:flex;gap:8px;align-items:flex-start;margin-bottom:8px">
+              <input type="radio" name="humidifier_pause_for_tests" value="0"
+                     {% if not profile.humidifier_pause_for_tests %}checked{% endif %}>
+              <span><span class="sett-toggle-label">Wait for a gap in its cycle</span>
+                <span class="sett-toggle-desc">For a humidifier Home Assistant can only
+                  watch. A scheduled test learns from the running sensor's history how
+                  long the humidifier stays off, starts in a gap long enough for the
+                  test, and stops if the humidifier starts anyway, then tries the next
+                  gap within the hour. Needs "Shows when it is running".</span></span>
             </label>
-          </div>
+            <label class="sett-hum-choice" style="display:flex;gap:8px;align-items:flex-start">
+              <input type="radio" name="humidifier_pause_for_tests" value="1"
+                     {% if profile.humidifier_pause_for_tests %}checked{% endif %}>
+              <span><span class="sett-toggle-label">Hold signal for an automation</span>
+                <span class="sett-toggle-desc">Turns on <code>{{ hum_hold_entity }}</code>
+                  20 seconds before the valve closes and off 2 minutes after it
+                  reopens, however the test ends (never longer than 45 minutes). Use
+                  the blueprint, or add the sensor to your own automation, to pause
+                  the humidifier while it is on.</span></span>
+            </label>
+          </fieldset>
+          <p style="margin:0 0 14px">
+            <a class="btn btn-secondary btn-sm" target="_blank" rel="noopener"
+               href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url={{ hum_blueprint_url | urlencode }}">Import blueprint</a>
+          </p>
           <div class="sett-form-grid" style="margin-bottom:14px">
             <div class="sett-form-group">
               <label for="sett_humidifier_running_entity">Shows when it is running</label>
               {% if _hp.running %}
+              <input type="search" class="hum-search" data-for="sett_humidifier_running_entity"
+                     placeholder="Search by name or ID" aria-label="Search running sensors"
+                     autocomplete="off" style="margin-bottom:6px">
               <select id="sett_humidifier_running_entity" name="humidifier_running_entity">
                 <option value="">None</option>
                 {% if profile.humidifier_running_entity and profile.humidifier_running_entity not in (_hp.running | map(attribute='entity_id') | list) %}
@@ -1281,9 +1266,50 @@
                      value="{{ '%g' % profile.humidifier_running_w if profile.humidifier_running_w else '' }}">
               <span class="sett-toggle-desc">Power sensors only.</span>
             </div>
+            <div class="sett-form-group">
+              <label for="sett_humidifier_circuit">Humidifier circuit</label>
+              <select id="sett_humidifier_circuit" name="humidifier_circuit">
+                {% for c in circuits %}
+                <option value="{{ c.circuit }}"
+                  {% if profile.humidifier_circuit == c.circuit
+                        or (not profile.humidifier_circuit and loop.first) %}selected{% endif %}>
+                  {{ c.display_name }}
+                </option>
+                {% endfor %}
+              </select>
+            </div>
           </div>
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>
+        <script>
+        // Search box narrows its list; every word must match the name or ID.
+        // While searching the list opens in place so the matches show.
+        document.querySelectorAll('#sett-humidifier .hum-search').forEach(function (box) {
+          const sel = document.getElementById(box.dataset.for);
+          if (!sel) return;
+          const opts = Array.from(sel.options).filter(o => o.value);
+          const typed = () => box.value.toLowerCase().split(/\s+/).filter(Boolean);
+          const matches = (o, words) => words.every(
+            w => (o.textContent + ' ' + o.value).toLowerCase().includes(w));
+          box.addEventListener('input', function () {
+            const words = typed();
+            let shown = 0;
+            opts.forEach(function (o) {
+              const hit = o.selected || matches(o, words);   // the saved one stays listed
+              o.hidden = o.disabled = !hit;
+              if (hit) shown++;
+            });
+            sel.size = words.length ? Math.min(Math.max(shown + 1, 2), 8) : 1;
+          });
+          box.addEventListener('keydown', function (e) {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();               // Enter picks the first match, not Save
+            const words = typed();
+            const first = words.length && opts.find(o => matches(o, words));
+            if (first) first.selected = true;
+          });
+        });
+        </script>
       </div>
 
       {#- Fixture checklist. An unticked box does not submit, so every row the

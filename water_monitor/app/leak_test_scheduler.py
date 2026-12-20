@@ -28,12 +28,16 @@ from .database import (
     insert_leak_test_history,
     is_circuit_winterized,
     run_db,
+    update_home_profile,
     upsert_leak_test_schedule)
 from .ha_client import HaClient
-from .humidifier_guard import (HumidifierGuard, HumidifierTry, applies_to,
-                               config_from_profile, read_running, stamp_try,
-                               PAUSE_SETTLE_S)
-from .leak_test_refill import (POST_RESTORE_WATCH_S,
+from .humidifier_guard import (GAP_WAIT, HUMIDIFIER_RUNNING,
+                               HUMIDIFIER_STARTED, NO_GAP,
+                               HumidifierGuard, HumidifierTry, applies_to,
+                               config_from_profile, learn_gaps, read_running,
+                               restore_left_off, stamp_try, PAUSE_SETTLE_S)
+from .leak_test_refill import (_parse_ts,
+                               POST_RESTORE_WATCH_S,
                                POST_RESTORE_DEMAND_L,
                                reconcile_leak_test_refills)
 
@@ -88,6 +92,14 @@ MAX_TRIES: int = 3
 # Tries further apart than this belong to different scheduled runs.
 _TRIES_EXPIRE = timedelta(hours=12)
 
+# After an add-on restart: a retry this overdue, or one for a test this old, is
+# dropped (it would close the valve in the morning), and an unfinished test's
+# result is awaited at least this long while HA comes back.
+RESTART_GRACE = timedelta(hours=1)
+RESUME_WAIT_S: float = 600.0
+# Two scheduled nights are never planned closer than this.
+MIN_RUN_GAP = timedelta(hours=18)
+
 # ``draw_verdict`` of a Failed test whose line held flat and then fell at once:
 # a valve opened. 'demand' = litres came back on reopen. Both mean water use.
 DRAW_HELD_THEN_DROP = "held_then_drop"
@@ -122,6 +134,16 @@ class SoftenerBlackoutUnknown(RuntimeError):
     test run inside one reads as a catastrophic leak. Skipping a test costs a
     night of cadence; running one blind costs a false verdict.
     """
+
+
+def _active_test(schedule) -> Optional[tuple]:
+    """(run_at, triggered_by) of the test a schedule row says is under way."""
+    try:
+        active = json.loads(_row_get(schedule, "active_test_json") or "null") or {}
+    except ValueError:
+        return None
+    run_at = _parse_ts(active.get("run_at"))
+    return (run_at, active.get("triggered_by") or "manual") if run_at else None
 
 
 def _row_get(row, key, default=None):
@@ -207,17 +229,24 @@ class LeakTestScheduler:
         # circuit -> (first try's start, tries so far, a leak was seen).
         self._tries: Dict[str, tuple] = {}
         self._tasks: Dict[str, Optional[asyncio.Task]] = {}
+        # Circuits whose test has its result and is only finishing up.
+        self._finishing: set[str] = set()
         # Strong refs for fire-and-forget guarded-run tasks so the GC can't
         # drop them mid-flight. _check_schedule spawns one per due test; the
         # task removes itself from the set when done.
         self._pending_scheduled: set[asyncio.Task] = set()
-        self._humidifier = HumidifierGuard(ha, db, run_db, alert_manager)
+        self._humidifier = HumidifierGuard(ha)
 
     def stop(self) -> None:
         self._stop.set()
 
     async def run(self) -> None:
         """Background loop — check for due scheduled tests every 60s."""
+        await self._hold_upkeep()           # a restart mid-test ends its hold now
+        for circuit_cfg in self._cfg.circuits:
+            t = asyncio.create_task(self._resume_test(circuit_cfg))
+            self._pending_scheduled.add(t)
+            t.add_done_callback(self._pending_scheduled.discard)
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=60)
@@ -225,12 +254,7 @@ class LeakTestScheduler:
             except asyncio.TimeoutError:
                 pass
 
-            # A humidifier a restart or a failed restore left off goes back on.
-            try:
-                await self._humidifier.recover(
-                    {c for c, on in self._running_tests.items() if on})
-            except Exception as e:
-                log.warning("humidifier recovery failed: %s", e)
+            await self._hold_upkeep()
 
             for circuit_cfg in self._cfg.circuits:
                 try:
@@ -238,6 +262,84 @@ class LeakTestScheduler:
                 except Exception as e:
                     log.error("[%s] leak test scheduler error: %s",
                               circuit_cfg.circuit, e)
+
+    async def _hold_upkeep(self) -> None:
+        """End a hold whose try is over (or a restart left behind) and post it
+        again after an HA restart."""
+        try:
+            prof = await run_db(get_home_profile, self._db)
+            marker = prof["humidifier_hold_json"] if prof is not None else None
+            if marker and await restore_left_off(self._ha, marker):
+                await run_db(update_home_profile, self._db,
+                             humidifier_hold_json=None)
+            cfg = config_from_profile(prof)
+            await self._humidifier.tick(
+                {c for c, on in self._running_tests.items() if on},
+                enabled=bool(cfg and cfg.pause))
+        except Exception as e:
+            log.warning("leak test hold upkeep failed: %s", e)
+
+    async def _gap_config(self, circuit: str):
+        """The humidifier settings when this circuit's scheduled tests wait for
+        its gaps (no hold, a running sensor), else None."""
+        try:
+            cfg = config_from_profile(await run_db(get_home_profile, self._db))
+        except sqlite3.Error as e:
+            log.warning("[%s] humidifier settings unreadable — testing without "
+                        "a gap: %s", circuit, e)
+            return None
+        if (cfg is None or cfg.pause or not cfg.running_entity
+                or not applies_to(cfg, circuit, self._cfg.circuits[0].circuit)):
+            return None
+        return cfg
+
+    async def _test_span_s(self, circuit_cfg: Any) -> float:
+        """Seconds a try needs the water still: firmware settle, the test, and
+        the reopen watch."""
+        try:
+            minutes = float(await self._ha.get_state_value(
+                circuit_cfg.leak_test_duration_entity, "30") or 30)
+        except (TypeError, ValueError):
+            minutes = 30.0
+        return 60 + minutes * 60 + POST_RESTORE_WATCH_S + 15
+
+    async def _await_humidifier_gap(self, circuit_cfg: Any,
+                                    window_end: datetime) -> Optional[str]:
+        """Wait for a humidifier gap long enough for a try. None = start now
+        (also when there is no gap mode or no reading); a result string = no
+        gap before ``window_end``."""
+        circuit = circuit_cfg.circuit
+        cfg = await self._gap_config(circuit)
+        if cfg is None:
+            return None
+        need_s = await self._test_span_s(circuit_cfg)
+        model, last_end = await learn_gaps(
+            self._ha, cfg, datetime.now(timezone.utc), self._ha_tz)
+        was_running: Optional[bool] = None
+        while True:
+            now = datetime.now(timezone.utc)
+            running = await read_running(self._ha, cfg)
+            if running is None:
+                return None                 # no reading: test as before
+            if was_running and not running:
+                last_end = now
+            off_for = (now - last_end).total_seconds() if last_end else 1e9
+            # Just stopped: its fill still shows on the flow rate for a moment.
+            if not running and off_for >= PAUSE_SETTLE_S:
+                if model is None:
+                    return None             # no history to judge by
+                if model.start_now(off_for, need_s):
+                    log.info("[%s] humidifier off %.0f s — starting in its gap",
+                             circuit, off_for)
+                    return None
+            if now >= window_end:
+                return NO_GAP
+            was_running = running
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=10)
+                return "stopping"
+            except asyncio.TimeoutError:
+                pass
 
     # --- Public API ---
 
@@ -248,34 +350,165 @@ class LeakTestScheduler:
         learn_best_hour has already chosen the right time, so there is no
         quiet-period wait here.
         """
-        if self._running_tests.get(circuit):
-            raise ValueError(f"Leak test already running on {circuit}")
-
         circuit_cfg = self._cfg.get_circuit(circuit)
         if not circuit_cfg:
             raise ValueError(f"Unknown circuit: {circuit}")
 
-        schedule    = await run_db(get_leak_test_schedule, self._db, circuit)
-        notify_pass = schedule["notify_on_pass"] if schedule else True
-        notify_fail = schedule["notify_on_fail"] if schedule else True
+        async def go():
+            schedule = await run_db(get_leak_test_schedule, self._db, circuit)
+            return await self._execute_test(
+                circuit_cfg,
+                notify_pass=schedule["notify_on_pass"] if schedule else True,
+                notify_fail=schedule["notify_on_fail"] if schedule else True,
+                triggered_by=triggered_by)
+        return await self._run_tracked(circuit, go)
 
+    async def _run_tracked(self, circuit: str, go) -> Dict[str, Any]:
+        """Run ``go()`` as this circuit's one test. The check and the flag have
+        no await between them, so two requests can't both start."""
+        if self._running_tests.get(circuit):
+            raise ValueError(f"Leak test already running on {circuit}")
         self._running_tests[circuit] = True
-        task = asyncio.create_task(self._execute_test(
-            circuit_cfg,
-            notify_pass=notify_pass,
-            notify_fail=notify_fail,
-            triggered_by=triggered_by,
-        ))
-        self._tasks[circuit] = task
         try:
-            result = await task
+            task = self._tasks[circuit] = asyncio.create_task(go())
+            return await task
         except asyncio.CancelledError:
-            result = {"result": "cancelled"}
+            return {"result": "cancelled"}
         finally:
             self._running_tests[circuit] = False
             self._tasks.pop(circuit, None)
+            self._finishing.discard(circuit)
 
-        return result
+    # --- Across an add-on restart ---
+    # The firmware finishes a test, reopens the valve and keeps the result
+    # whether or not the add-on is there. The schedule row remembers the test
+    # under way (active_test_json, until its alert is out) and the run still
+    # owed (retry_json).
+
+    async def _remember(self, circuit: str, **cols) -> None:
+        """Store restart state. Never stops a test."""
+        try:
+            await run_db(upsert_leak_test_schedule, self._db, circuit, **cols)
+        except sqlite3.Error as e:
+            log.warning("[%s] leak-test restart state not stored: %s", circuit, e)
+
+    def _retry_json(self, circuit: str,
+                    at: Optional[datetime] = None) -> Optional[str]:
+        first, tries, leak_seen = self._tries.get(circuit, (None, 0, False))
+        if at is None and not tries:
+            return None
+        return json.dumps({"at": at.isoformat() if at else None,
+                           "first": first.isoformat() if first else None,
+                           "tries": tries, "leak": leak_seen})
+
+    async def _run_again_at(self, circuit: str, at: datetime) -> None:
+        """Move the next run to ``at``, and keep it there across a restart."""
+        await run_db(upsert_leak_test_schedule, self._db, circuit,
+                     next_run_at=at.isoformat(),
+                     retry_json=self._retry_json(circuit, at))
+
+    async def restore_next_run(self, circuit: str, schedule: Any) -> None:
+        """Boot: keep a run that is still owed, otherwise recompute the next
+        one — never a second one on top of a test that already ran."""
+        try:
+            state = json.loads(_row_get(schedule, "retry_json") or "null") or {}
+        except ValueError:
+            state = {}
+        first, at = _parse_ts(state.get("first")), _parse_ts(state.get("at"))
+        if first is not None and state.get("tries"):
+            self._tries[circuit] = (first, int(state["tries"]),
+                                    bool(state.get("leak")))
+        if at is not None and datetime.now(timezone.utc) - at <= RESTART_GRACE:
+            log.info("[%s] keeping the leak-test run due %s", circuit,
+                     at.isoformat())
+            await run_db(upsert_leak_test_schedule, self._db, circuit,
+                         next_run_at=at.isoformat())
+            return
+        await self._update_next_run(
+            circuit, schedule,
+            last_run=await run_db(self._last_scheduled_sync, circuit, schedule))
+
+    def _last_scheduled_sync(self, circuit: str, schedule: Any
+                             ) -> Optional[datetime]:
+        """When this circuit's last scheduled test began, one a restart
+        interrupted (no row yet) included."""
+        row = self._db.execute(
+            "SELECT MAX(run_at) FROM leak_test_history "
+            "WHERE circuit = ? AND triggered_by = 'scheduled'",
+            (circuit,)).fetchone()
+        active = _active_test(schedule)
+        seen = [_parse_ts(row[0]) if row else None,
+                active[0] if active and active[1] == "scheduled" else None]
+        return max((t for t in seen if t is not None), default=None)
+
+    async def _resume_test(self, circuit_cfg: Any) -> None:
+        """Boot: finish the test a restart interrupted, if there is one."""
+        circuit = circuit_cfg.circuit
+        try:
+            schedule = await run_db(get_leak_test_schedule, self._db, circuit)
+            active = _active_test(schedule)
+            if active is None:
+                return
+            run_at, triggered_by = active
+            log.info("[%s] add-on restarted during the leak test of %s — "
+                     "reading its result", circuit, run_at.isoformat())
+            result = await self._run_tracked(
+                circuit, lambda: self._execute_resumed(
+                    circuit_cfg, schedule, run_at, triggered_by))
+            if (result.get("humidifier_abort") and triggered_by == "scheduled"
+                    and datetime.now(timezone.utc) - run_at <= RESTART_GRACE):
+                await self._plan_retry(circuit, run_at, demand=True, leak=False)
+        except Exception as e:
+            log.error("[%s] could not resume the leak test: %s", circuit, e,
+                      exc_info=True)
+
+    async def _execute_resumed(self, circuit_cfg: Any, schedule: Any,
+                               run_at: datetime, triggered_by: str
+                               ) -> Dict[str, Any]:
+        circuit = circuit_cfg.circuit
+        notify = (schedule["notify_on_pass"], schedule["notify_on_fail"])
+        row = await run_db(self._test_row_sync, circuit, run_at)
+        if row is not None:
+            # Interrupted after the result was stored: only what follows from
+            # it is owed (nothing follows from a try that was called off).
+            if row["result"] in (HUMIDIFIER_STARTED, LEAK_TEST_START_FAILED):
+                await self._remember(circuit, active_test_json=None)
+                return {"result": row["result"], "skipped": True}
+            effective, _ = await self._conclude_test(
+                circuit_cfg, run_at, *notify, triggered_by, row["result"],
+                row["draw_verdict"], bool(_row_get(row, "humidifier_ran")),
+                row["duration_minutes"], row["pressure_drop_psi"])
+            return {"result": row["result"], "effective_result": effective}
+
+        # The firmware keeps the last result, so one that has not changed since
+        # before this test began belongs to an older one.
+        state = await self._ha.get_state(circuit_cfg.leak_test_result_sensor) or {}
+        ended = None
+        if state.get("state") in TERMINAL_RESULTS:
+            changed = _parse_ts(state.get("last_changed"))
+            if changed is not None and changed < run_at:
+                await self._store_result(circuit, run_at, triggered_by,
+                                         LEAK_TEST_START_FAILED,
+                                         None, None, None, None)
+                await self._remember(circuit, active_test_json=None)
+                return {"result": LEAK_TEST_START_FAILED, "skipped": True}
+            # last_changed moves when HA itself restarts: only one inside the
+            # test's own span says when it ended.
+            span = timedelta(seconds=await self._test_span_s(circuit_cfg))
+            ended = (changed if changed is not None
+                     and changed - run_at <= span else None,)
+        hum = await self._humidifier_start(circuit) if ended is None else None
+        try:
+            return await self._execute_sealed(
+                circuit_cfg, run_at, *notify, triggered_by, hum,
+                resumed=True, ended=ended)
+        finally:
+            await self._humidifier_finish(circuit, run_at, hum)
+
+    def _test_row_sync(self, circuit: str, run_at: datetime):
+        return self._db.execute(
+            "SELECT * FROM leak_test_history WHERE circuit = ? AND run_at = ? "
+            "ORDER BY id DESC LIMIT 1", (circuit, run_at.isoformat())).fetchone()
 
     def learn_best_hour(self, circuit: str) -> Optional[int]:
         """Quietest local hour for this circuit (shared helper — see
@@ -343,19 +576,19 @@ class LeakTestScheduler:
     def is_running(self, circuit: str) -> bool:
         return self._running_tests.get(circuit, False)
 
-    def cancel(self, circuit: str) -> None:
-        """Cancel a running leak test.
-
-        Cancels the asyncio task so _execute_test stops polling immediately;
-        is_running() returns False right away so the UI reflects the abort
-        without waiting for the next firmware poll. The firmware has already
-        received the stop command from the abort route by this point.
+    def cancel(self, circuit: str) -> bool:
+        """Stop watching a test the abort route has just stopped. False when
+        there is nothing to stop: no test, or one that already has its result —
+        that one runs on, so its alert and retry are not lost. is_running()
+        clears once the task has really ended.
         """
         task = self._tasks.get(circuit)
-        if task and not task.done():
+        if task is None or task.done() or circuit in self._finishing:
+            return False
+        if not task.cancelling():
             task.cancel()
-        self._running_tests[circuit] = False
         log.info("[%s] leak test cancelled via abort", circuit)
+        return True
 
     def get_history(self, circuit: str, limit: int = 20) -> list:
         return get_leak_test_history(self._db, circuit, limit)
@@ -410,10 +643,40 @@ class LeakTestScheduler:
             # that. after_trigger=True prevents auto-learn from scheduling
             # another run today if it picked a later hour.
             await self._update_next_run(circuit, schedule, after_trigger=True)
+            # Owed until it starts: it may first wait for a humidifier gap.
+            await self._remember(circuit, retry_json=self._retry_json(circuit, now))
 
             async def _run_guarded():
                 try:
-                    await self.run_now(circuit, triggered_by="scheduled")
+                    # Gap mode: each try waits for a humidifier gap, and one the
+                    # humidifier interrupted tries the next gap, within the hour.
+                    window_end = datetime.now(timezone.utc) + GAP_WAIT
+                    cfg = self._cfg.get_circuit(circuit)
+                    for _ in range(MAX_TRIES):
+                        skip = await self._await_humidifier_gap(cfg, window_end)
+                        if skip == "stopping":
+                            return
+                        if skip:
+                            await self._store_result(
+                                circuit, datetime.now(timezone.utc),
+                                "scheduled", skip, None, None, None, None)
+                            await self._remember(
+                                circuit, retry_json=self._retry_json(circuit))
+                            return
+                        await self._remember(
+                            circuit, retry_json=self._retry_json(circuit))
+                        result = await self.run_now(circuit,
+                                                    triggered_by="scheduled")
+                        if not (isinstance(result, dict)
+                                and result.get("humidifier_abort")):
+                            return
+                        # The valve is still reopening and the line refilling.
+                        try:
+                            await asyncio.wait_for(self._stop.wait(),
+                                                   timeout=POST_RESTORE_WATCH_S)
+                            return
+                        except asyncio.TimeoutError:
+                            pass
                 except ValueError as e:
                     log.warning("[%s] scheduled leak test skipped: %s", circuit, e)
                 except Exception as e:
@@ -445,21 +708,22 @@ class LeakTestScheduler:
         if tries >= MAX_TRIES or not (demand or humidifier
                                       or (leak and not leak_seen)):
             self._tries.pop(circuit, None)
+            await self._remember(circuit, retry_json=None)
             return None
         candidate = (datetime.now(timezone.utc)
                      + timedelta(minutes=RETRY_INTERRUPTED_MIN))
         retry_at = (await run_db(self._push_past_softener_blackout,
                                  candidate.astimezone(self._ha_tz), circuit)
                     ).astimezone(timezone.utc)
-        await run_db(upsert_leak_test_schedule, self._db, circuit,
-                     next_run_at=retry_at.isoformat())
         self._tries[circuit] = (first, tries, leak_seen or leak)
+        await self._run_again_at(circuit, retry_at)
         log.info("[%s] leak test try %d of %d settled nothing — next try %s",
                  circuit, tries, MAX_TRIES, retry_at.isoformat())
         return retry_at
 
     async def _update_next_run(self, circuit: str, schedule: Any,
-                               *, after_trigger: bool = False) -> None:
+                               *, after_trigger: bool = False,
+                               last_run: Optional[datetime] = None) -> None:
         """Compute and store the next run timestamp.
 
         With auto_learn_hour enabled (default) the best quiet hour is re-learned
@@ -495,7 +759,7 @@ class LeakTestScheduler:
         # _compute_next_run reaches the DB through _push_past_softener_blackout,
         # so it takes the DB hop too.
         next_run = await run_db(self._compute_next_run, schedule,
-                                after_trigger=after_trigger)
+                                after_trigger=after_trigger, last_run=last_run)
         if next_run:
             await run_db(upsert_leak_test_schedule, self._db, circuit,
                          next_run_at=next_run.isoformat())
@@ -599,16 +863,25 @@ class LeakTestScheduler:
                                                    microsecond=0)
                     _next = (_midnight + timedelta(minutes=_blackout[1])
                              ).astimezone(timezone.utc)
-                    await run_db(upsert_leak_test_schedule, self._db,
-                                              circuit, next_run_at=_next.isoformat())
+                    await self._run_again_at(circuit, _next)
                 except Exception as _ex:
                     log.warning("[%s] could not reschedule deferred test: %s",
                                 circuit, _ex)
                 return {"result": result, "skipped": True}
 
-        # --- Humidifier: off for this try, back on once it is over ---
+        # --- Humidifier: held for this try, released once it is over ---
         hum = await self._humidifier_start(circuit)
         try:
+            # Gap mode: never close the valve on a fill already under way (a
+            # scheduled test has waited for its gap; "Run now" has not).
+            if (hum is not None and hum.abort_on_run
+                    and await read_running(self._ha, hum.cfg)):
+                log.info("[%s] leak test skipped — humidifier running", circuit)
+                await self._store_result(circuit, run_at, triggered_by,
+                                         HUMIDIFIER_RUNNING,
+                                         None, None, None, None)
+                return {"result": HUMIDIFIER_RUNNING, "skipped": True,
+                        "humidifier_abort": True}
             return await self._execute_sealed(
                 circuit_cfg, run_at, notify_pass, notify_fail, triggered_by,
                 hum)
@@ -616,18 +889,18 @@ class LeakTestScheduler:
             await self._humidifier_finish(circuit, run_at, hum)
 
     async def _humidifier_start(self, circuit: str) -> Optional[HumidifierTry]:
-        """This try's humidifier record, after turning it off when set to.
-        None = no humidifier on this circuit. Never stops the test."""
+        """This try's humidifier record, after starting the hold when set
+        to. None = no humidifier on this circuit. Never stops the test."""
         try:
             cfg = config_from_profile(
                 await run_db(get_home_profile, self._db))
             if cfg is None or not applies_to(
                     cfg, circuit, self._cfg.circuits[0].circuit):
                 return None
-            hum = HumidifierTry(cfg)
+            hum = HumidifierTry(cfg, abort_on_run=not cfg.pause)
             if cfg.pause:
-                hum.control = await self._humidifier.pause(cfg, circuit)
-                if hum.control == "paused":
+                hum.control = await self._humidifier.hold(circuit)
+                if hum.control == "held":
                     try:            # let a fill it cut off stop registering
                         await asyncio.wait_for(self._stop.wait(),
                                                timeout=PAUSE_SETTLE_S)
@@ -635,14 +908,14 @@ class LeakTestScheduler:
                         pass
             return hum
         except Exception as e:
-            log.warning("[%s] humidifier pause failed (non-fatal): %s",
+            log.warning("[%s] leak test hold failed (non-fatal): %s",
                         circuit, e)
             return None
 
     async def _humidifier_finish(self, circuit: str, run_at: datetime,
                                  hum: Optional[HumidifierTry]) -> None:
-        """Record the try and turn the humidifier back on. Runs however the
-        try ended; a humidifier still off is retried by the minute loop."""
+        """Record the try and end the hold. Runs however the try ended; a
+        hold left on is ended by the minute loop."""
         if hum is None:
             return
         try:
@@ -650,21 +923,18 @@ class LeakTestScheduler:
         except Exception as e:
             log.warning("[%s] could not store humidifier record: %s",
                         circuit, e)
-        if hum.control in ("paused", "failed"):
+        if hum.control is not None:
             try:
-                await self._humidifier.restore()
+                await self._humidifier.release()
             except Exception as e:
-                log.warning("[%s] humidifier restore failed (minute loop "
+                log.warning("[%s] leak test hold release failed (minute loop "
                             "retries): %s", circuit, e)
 
-    async def _execute_sealed(
-        self, circuit_cfg: Any, run_at: datetime, notify_pass: bool,
-        notify_fail: bool, triggered_by: str, hum: Optional[HumidifierTry],
-    ) -> Dict[str, Any]:
-        """_execute_test from the live-flow check on: the part a paused
-        humidifier stays off for, through the post-restore watch."""
+    async def _begin_test(self, circuit_cfg: Any, run_at: datetime,
+                          triggered_by: str) -> tuple:
+        """Last check, then start the firmware test. Returns (the "Not run"
+        result or None when started, the pressure before closing)."""
         circuit = circuit_cfg.circuit
-        name    = circuit_cfg.label
 
         # --- Pre-check: water already running ---
         # The firmware refuses too (result 11), but checking here avoids
@@ -676,13 +946,12 @@ class LeakTestScheduler:
             await self._store_result(circuit, run_at, triggered_by, result,
                                      None, None, None, None)
             try:
-                _next = run_at + timedelta(minutes=RETRY_AFTER_DEMAND_MIN)
-                await run_db(upsert_leak_test_schedule, self._db,
-                                          circuit, next_run_at=_next.isoformat())
+                await self._run_again_at(
+                    circuit, run_at + timedelta(minutes=RETRY_AFTER_DEMAND_MIN))
             except Exception as _ex:
                 log.warning("[%s] could not reschedule deferred test: %s",
                             circuit, _ex)
-            return {"result": result, "skipped": True}
+            return result, None
 
         # --- Pre-close pressure: context only ---
         # The verdict is judged against the firmware's post-settle baseline,
@@ -698,6 +967,9 @@ class LeakTestScheduler:
                 circuit_cfg.pressure_avg_sensor)
 
         # --- Start the firmware leak test ---
+        # Remembered first: a restart right after the start must still find it.
+        await self._remember(circuit, active_test_json=json.dumps(
+            {"run_at": run_at.isoformat(), "triggered_by": triggered_by}))
         log.info("[%s] starting leak test (triggered_by=%s)", circuit, triggered_by)
         # turn_on() returns False when the HA service call did not succeed (no
         # HTTP session, non-200, transport error). That bool must not be
@@ -712,7 +984,29 @@ class LeakTestScheduler:
             result = LEAK_TEST_START_FAILED
             await self._store_result(circuit, run_at, triggered_by, result,
                                      None, None, None, None)
-            return {"result": result, "skipped": True}
+            await self._remember(circuit, active_test_json=None)
+            return result, None
+        return None, pre_close_psi
+
+    async def _execute_sealed(
+        self, circuit_cfg: Any, run_at: datetime, notify_pass: bool,
+        notify_fail: bool, triggered_by: str, hum: Optional[HumidifierTry],
+        *, resumed: bool = False, ended: Optional[tuple] = None,
+    ) -> Dict[str, Any]:
+        """_execute_test from the live-flow check on: the span the hold
+        covers, through the post-restore watch.
+
+        ``resumed`` = the add-on restarted during this test: it is already
+        started and part of its trace is missing. ``ended`` = it also finished
+        while the add-on was away: (when, or None if unknown,).
+        """
+        circuit = circuit_cfg.circuit
+        pre_close_psi = None
+        if not resumed:
+            skip, pre_close_psi = await self._begin_test(
+                circuit_cfg, run_at, triggered_by)
+            if skip:
+                return {"result": skip, "skipped": True}
 
         # Wait for result — firmware takes 60s settle + configured duration +
         # 2min buffer. duration_minutes is NOT a DB column; it lives on the ESP
@@ -726,22 +1020,27 @@ class LeakTestScheduler:
             cfg_duration = 30
         max_wait_seconds = 60 + (cfg_duration * 60) + 120
         start_wait   = datetime.now(timezone.utc)
+        if resumed:
+            max_wait_seconds = max(
+                RESUME_WAIT_S,
+                max_wait_seconds - (start_wait - run_at).total_seconds())
+        seen_running = False
         final_result = "In progress"
         result_str   = "unknown"   # initialised before loop so timeout log is safe
         monitor_started_at: Optional[datetime] = None
 
-        # A test interrupted part-way still happened, and the interruption is
-        # itself worth seeing, so both interruption paths MUST write a row —
+        # A test stopped part-way still happened, so it MUST write a row —
         # otherwise an aborted test vanishes from history entirely. The abort
         # button cancels the task, so CancelledError — a BaseException — has to
         # be caught explicitly, and re-raised so the cancellation still takes
         # effect.
-        def _interrupted_row(reason: str):
-            return self._store_result(
+        async def _interrupted_row(reason: str):
+            await self._store_result(
                 circuit, run_at, triggered_by, reason,
                 round((datetime.now(timezone.utc) - run_at
                        ).total_seconds() / 60, 1),
                 None, None, None)
+            await self._remember(circuit, active_test_json=None)
 
         # Fast-pressure samples accumulated during the monitor window — the
         # sustained-drop figure is a MEDIAN over the tail of these, not a single
@@ -767,8 +1066,8 @@ class LeakTestScheduler:
             while (datetime.now(timezone.utc) - start_wait).total_seconds() < max_wait_seconds:
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=10)
-                    # Add-on shutting down (restart / update) mid-test.
-                    await _interrupted_row("Stopped manually")
+                    # Add-on shutting down (restart / update) mid-test: the
+                    # firmware finishes it and the next start reads the result.
                     return {"result": "cancelled"}
                 except asyncio.TimeoutError:
                     pass
@@ -779,6 +1078,19 @@ class LeakTestScheduler:
                     # Valve closing or closed: the window a fill would show in.
                     hum.record(await read_running(self._ha, hum.cfg),
                                datetime.now(timezone.utc))
+                    if hum.abort_on_run and hum.running_now:
+                        # Its fill would read as a leak: stop (the valve
+                        # reopens) and let the next gap try. If HA does not take
+                        # the stop the test is still running, so keep reading
+                        # it: its real result must not be lost.
+                        log.info("[%s] humidifier started mid-test — stopping",
+                                 circuit)
+                        if await self._ha.turn_off(circuit_cfg.leak_test_switch):
+                            await _interrupted_row(HUMIDIFIER_STARTED)
+                            return {"result": HUMIDIFIER_STARTED,
+                                    "skipped": True, "humidifier_abort": True}
+                        log.warning("[%s] the test could not be stopped — "
+                                    "still reading it", circuit)
 
                 # First sighting of "In progress" = the firmware has sealed the
                 # valve, settled, frozen its baseline and started measuring
@@ -803,6 +1115,8 @@ class LeakTestScheduler:
                 if result_str in TERMINAL_RESULTS:
                     final_result = result_str
                     break
+                if result_str not in ("unknown", "unavailable", "", None):
+                    seen_running = True
             else:
                 log.warning(
                     "[%s] leak test timed out after %.0f s — firmware result '%s' not in "
@@ -813,9 +1127,31 @@ class LeakTestScheduler:
                 )
                 final_result = "Timed out — no terminal result received"
         except asyncio.CancelledError:
-            # Abort button — cancel() cancels this task directly.
-            await _interrupted_row("Stopped manually")
-            raise
+            if self._stop.is_set():
+                raise                       # shutting down, as above
+            # Abort button — cancel() cancels this task directly. A test that
+            # ended since the last poll keeps its real result. (Before "In
+            # progress" was seen, the sensor may still show an older test's.)
+            final_result = (
+                await self._ha.get_state_value(
+                    circuit_cfg.leak_test_result_sensor, "unknown")
+                if monitor_started_at is not None else "unknown")
+            if (final_result not in TERMINAL_RESULTS
+                    or final_result == "Stopped manually"):
+                await _interrupted_row("Stopped manually")
+                raise
+            asyncio.current_task().uncancel()
+
+        # The result is in: an Abort from here on has nothing left to stop.
+        self._finishing.add(circuit)
+        if resumed:
+            # The trace and the monitored time miss the part while the add-on
+            # was away, so nothing is worked out from them.
+            monitor_started_at, monitor_samples = None, []
+            if (ended is None and not seen_running
+                    and final_result in TERMINAL_RESULTS):
+                ended = (None,)             # HA was late back: already over
+        ended_at = datetime.now(timezone.utc) if ended is None else ended[0]
 
         # --- What the test measured ---
         # Read AFTER the terminal result: both firmware globals latch until the
@@ -839,6 +1175,8 @@ class LeakTestScheduler:
         final_psi = await self._read_float(circuit_cfg.pressure_fast_sensor)
         if final_psi is None:
             final_psi = await self._read_float(circuit_cfg.pressure_avg_sensor)
+        if ended is not None:
+            final_psi = None                # the valve has long reopened
         final_read_ts = datetime.now(timezone.utc)
 
         pressure_drop = (
@@ -865,8 +1203,9 @@ class LeakTestScheduler:
             if closed_psi is not None and baseline_psi is not None
             else None
         )
-        duration_minutes = round(
-            (datetime.now(timezone.utc) - run_at).total_seconds() / 60, 1)
+        duration_minutes = (
+            round((ended_at - run_at).total_seconds() / 60, 1)
+            if ended_at is not None else None)
         monitor_minutes = (
             round((datetime.now(timezone.utc) - monitor_started_at
                    ).total_seconds() / 60, 2)
@@ -894,7 +1233,8 @@ class LeakTestScheduler:
             monitor_minutes=monitor_minutes, threshold_psi=threshold_psi,
             est_leak_ml_min=est_leak,
             baseline_read_ts=baseline_read_ts.isoformat(),
-            final_read_ts=final_read_ts.isoformat(),
+            final_read_ts=(final_read_ts.isoformat()
+                           if final_psi is not None else None),
             final_window_s=final_window_s,
             sustained_drop_psi=sustained_drop_psi,
             monitor_started_at=(monitor_started_at.isoformat()
@@ -918,8 +1258,8 @@ class LeakTestScheduler:
         # STRICT invariant: a failure here must never affect the leak test's own
         # result — everything is best-effort and writes only annotation columns.
         try:
-            await self._pump_cross_check(
-                circuit, run_at, datetime.now(timezone.utc))
+            if ended_at is not None:
+                await self._pump_cross_check(circuit, run_at, ended_at)
         except Exception as e:
             log.warning("[%s] pump cross-check failed (non-fatal): %s",
                         circuit, e)
@@ -932,12 +1272,56 @@ class LeakTestScheduler:
         held = failed and held_then_dropped(
             baseline_psi, threshold_psi, monitor_samples)
         draw_verdict = DRAW_HELD_THEN_DROP if held else None
-        try:
-            draw_verdict = await self._post_restore_draw_check(
-                circuit_cfg, held=held)
-        except Exception as e:
-            log.warning("[%s] post-restore draw check failed (non-fatal): %s",
-                        circuit, e)
+        if ended is None:                   # else the reopen is long past
+            try:
+                draw_verdict = await self._post_restore_draw_check(
+                    circuit_cfg, held=held)
+            except Exception as e:
+                log.warning("[%s] post-restore draw check failed (non-fatal): %s",
+                            circuit, e)
+            if self._stop.is_set():
+                return {"result": "cancelled"}   # the next start alerts
+
+        effective_result, retry_at = await self._conclude_test(
+            circuit_cfg, run_at, notify_pass, notify_fail, triggered_by,
+            final_result, draw_verdict, bool(hum is not None and hum.ran),
+            duration_minutes, pressure_drop)
+
+        log.info("[%s] leak test complete — %s (monitored %.2f min, %.2f PSI "
+                 "drop, %.2f PSI lost settling, est %s mL/min)",
+                 circuit, effective_result,
+                 monitor_minutes or 0, pressure_drop or 0, settle_loss or 0,
+                 f"{est_leak:.1f}" if est_leak is not None else "n/a")
+
+        return {
+            "result":           final_result,
+            "effective_result": effective_result,
+            "duration_minutes": duration_minutes,
+            "monitor_minutes":  monitor_minutes,
+            "baseline_psi":     baseline_psi,
+            "closed_psi":       closed_psi,
+            "settle_loss_psi":  settle_loss,
+            "final_psi":        final_psi,
+            "pressure_drop_psi": pressure_drop,
+            "est_leak_ml_min":  est_leak,
+            "draw_verdict":     draw_verdict,
+            "retry_at":         retry_at.isoformat() if retry_at else None,
+            "passed":           final_result == "Passed — no leak detected",
+            "humidifier_ran":   hum.ran if hum is not None else None,
+        }
+
+    async def _conclude_test(
+        self, circuit_cfg: Any, run_at: datetime, notify_pass: bool,
+        notify_fail: bool, triggered_by: str, final_result: str,
+        draw_verdict: Optional[str], hum_ran: bool,
+        duration_minutes: Optional[float], pressure_drop: Optional[float],
+    ) -> tuple:
+        """What a stored result leads to: refill tags, a retry, the alert.
+        Returns (effective result, retry time or None). ``hum_ran`` only ever
+        explains: it never changes the result, the verdict or an alert."""
+        circuit = circuit_cfg.circuit
+        name    = circuit_cfg.label
+        failed  = final_result.startswith("Failed")
 
         # --- Tag the refill the reopen just produced ---
         # Runs AFTER the draw check so draw_verdict is stored: a 'demand' test
@@ -959,10 +1343,9 @@ class LeakTestScheduler:
             else final_result
         )
 
-        # Explanation only: never changes the result, the verdict or an alert.
-        hum_ran = bool(hum is not None and hum.ran)
         retry_at = None
-        if triggered_by == "scheduled":
+        if (triggered_by == "scheduled"
+                and datetime.now(timezone.utc) - run_at <= RESTART_GRACE):
             try:
                 retry_at = await self._plan_retry(
                     circuit, run_at, demand=demand, leak=failed and not demand,
@@ -980,7 +1363,7 @@ class LeakTestScheduler:
         am = self._alert_manager
         if am and passed and notify_pass:
             await am.alert_leak_test_passed(
-                circuit, duration_minutes or 0, name)
+                circuit, duration_minutes, name)
         elif am and not passed and notify_fail and "Passed" not in final_result:
             if demand:
                 # Never "leak detected" — a fixture was running, so the test
@@ -997,7 +1380,7 @@ class LeakTestScheduler:
                     )
             elif "Failed" in final_result or "leak" in final_result.lower():
                 await am.alert_leak_test_failed(
-                    circuit, pressure_drop or 0, name,
+                    circuit, pressure_drop, name,
                     note=(("The humidifier was running during this test, so "
                            "its fill may be the cause. "
                            + ("It will be tested again shortly."
@@ -1012,28 +1395,8 @@ class LeakTestScheduler:
                     notification_id=f"water_leak_test_result_{circuit}",
                 )
 
-        log.info("[%s] leak test complete — %s (monitored %.2f min, %.2f PSI "
-                 "drop, %.2f PSI lost settling, est %s mL/min)",
-                 circuit, effective_result,
-                 monitor_minutes or 0, pressure_drop or 0, settle_loss or 0,
-                 f"{est_leak:.1f}" if est_leak is not None else "n/a")
-
-        return {
-            "result":           final_result,
-            "effective_result": effective_result,
-            "duration_minutes": duration_minutes,
-            "monitor_minutes":  monitor_minutes,
-            "baseline_psi":     baseline_psi,
-            "closed_psi":       closed_psi,
-            "settle_loss_psi":  settle_loss,
-            "final_psi":        final_psi,
-            "pressure_drop_psi": pressure_drop,
-            "est_leak_ml_min":  est_leak,
-            "draw_verdict":     draw_verdict,
-            "retry_at":         retry_at.isoformat() if retry_at else None,
-            "passed":           passed,
-            "humidifier_ran":   hum.ran if hum is not None else None,
-        }
+        await self._remember(circuit, active_test_json=None)
+        return effective_result, retry_at
 
     async def _read_float(self, entity_id: str) -> Optional[float]:
         """Read one HA entity as a float. None for an unset role, a missing
@@ -1292,16 +1655,16 @@ class LeakTestScheduler:
 
     def _compute_next_run(
         self, schedule: Any, now: Optional[datetime] = None,
-        *, after_trigger: bool = False,
+        *, after_trigger: bool = False, last_run: Optional[datetime] = None,
     ) -> Optional[datetime]:
         """Next scheduled run, in UTC.
 
         The candidate is built in local (HA) time so ``run_hour=2`` means 2 AM
         local, not 2 AM UTC; ``now`` defaults to ``datetime.now(self._ha_tz)``
         and must be tz-aware. ``after_trigger`` (set by ``_check_schedule``
-        right after dispatch) keeps auto-learn moving ``run_hour`` later today
-        from scheduling a second test the same day; only the daily branch needs
-        it — weekly/fortnightly/monthly already have ≥7-day gaps.
+        right after dispatch) and ``last_run`` (the last scheduled test, at
+        boot) keep auto-learn moving ``run_hour`` later today from scheduling a
+        second test the same day: the run is at least MIN_RUN_GAP after it.
         """
         if now is None:
             now = datetime.now(self._ha_tz)
@@ -1309,6 +1672,9 @@ class LeakTestScheduler:
             raise ValueError("now must be timezone-aware")
 
         now_local  = now.astimezone(self._ha_tz)
+        ran        = now if after_trigger else last_run
+        after      = (now_local if ran is None else
+                      max(now_local, ran.astimezone(self._ha_tz) + MIN_RUN_GAP))
         freq       = schedule["frequency"]
         run_hour   = schedule["run_hour"]       # 0 is midnight, not unset
         if run_hour is None:
@@ -1327,11 +1693,9 @@ class LeakTestScheduler:
 
             days = 0
             candidate = _pushed(days)
-            if candidate <= now_local:
-                days = 1
+            while candidate <= after and days < 3:
+                days += 1
                 candidate = _pushed(days)
-            if after_trigger and candidate - now_local < timedelta(hours=18):
-                candidate = _pushed(days + 1)
             return candidate.astimezone(timezone.utc)
 
         target_dow = schedule["day_of_week"] or 0   # 0=Monday
@@ -1341,7 +1705,7 @@ class LeakTestScheduler:
         # correct next run (mirroring the daily branch's same-day handling).
         candidate = (now_local + timedelta(days=days_ahead)).replace(
             hour=run_hour, minute=run_minute, second=0, microsecond=0)
-        if days_ahead == 0 and candidate <= now_local:
+        if days_ahead == 0 and candidate <= after:
             days_ahead = 7
             candidate = (now_local + timedelta(days=days_ahead)).replace(
                 hour=run_hour, minute=run_minute, second=0, microsecond=0)
@@ -1355,7 +1719,7 @@ class LeakTestScheduler:
             candidate = _nth_weekday_of_month(
                 now_local.year, now_local.month, target_dow, week_of_month,
                 run_hour, run_minute, self._ha_tz)
-            if candidate.astimezone(timezone.utc) <= now.astimezone(timezone.utc):
+            if candidate.astimezone(timezone.utc) <= after.astimezone(timezone.utc):
                 if now_local.month == 12:
                     candidate = _nth_weekday_of_month(
                         now_local.year + 1, 1, target_dow, week_of_month,

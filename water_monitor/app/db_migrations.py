@@ -36,8 +36,8 @@ _BASELINE_VERSION: int = 20260801
 # reorder a shipped number: 20260819 shipped in September under August's prefix
 # and STAYS that way — renumbering it would make the live databases it stamped
 # fail the _UPGRADEABLE_VERSIONS check below and be told to delete themselves.
-# THE NEXT MIGRATION IS 20260914.
-_CURRENT_VERSION: int = 20260913
+# THE NEXT MIGRATION IS 20260916.
+_CURRENT_VERSION: int = 20260915
 
 # Roles removed when the firmware switched waveform delivery from 5 chunked
 # text sensors to a single HA event (firmware 3.8.0). Old DBs may still carry
@@ -2035,6 +2035,31 @@ def _apply_humidifier_columns(conn: sqlite3.Connection) -> None:
     log.info("Migration 20260913: humidifier columns ready")
 
 
+def _apply_humidifier_hold_opt_in(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260914 — dev71's "pause" meant the add-on
+    switched humidifier_entity itself; since dev72 the same flag posts a hold
+    only an automation acts on. A dev71 home has none yet, so it goes back to
+    waiting for gaps until hold is chosen. humidifier_hold_json stays: the
+    scheduler turns a humidifier dev71 left off back on."""
+    if not _has_table(conn, "home_profile"):
+        return
+    n = conn.execute(
+        "UPDATE home_profile SET humidifier_pause_for_tests = 0, "
+        "  humidifier_entity = NULL "
+        "WHERE humidifier_entity IS NOT NULL").rowcount
+    conn.commit()
+    log.info("Migration 20260914: %d dev71 humidifier setting(s) reset", n)
+
+
+def _apply_leak_test_restart_state(conn: sqlite3.Connection) -> None:
+    """Forward migration to 20260915 — the leak test under way and the run
+    still owed, kept across an add-on restart (see schema.sql)."""
+    _add_columns(conn, "leak_test_schedule",
+                 (("active_test_json", "TEXT"), ("retry_json", "TEXT")),
+                 if_table_exists=True)
+    conn.commit()
+
+
 # Ordered forward-migration chain, (introduced_in_version, apply_fn): a DB
 # stamped at V already HAS every step with introduced <= V and needs exactly
 # the steps with introduced > V, in this order. Every apply fn is idempotent,
@@ -2073,6 +2098,8 @@ _MIGRATIONS: tuple = (
     (20260911, _apply_softener_cycle_override),
     (20260912, _apply_held_then_drop_verdicts),
     (20260913, _apply_humidifier_columns),
+    (20260914, _apply_humidifier_hold_opt_in),
+    (20260915, _apply_leak_test_restart_state),
 )
 
 # Versions a DB may legitimately be stamped with and still be upgradeable.

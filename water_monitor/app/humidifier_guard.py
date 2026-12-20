@@ -1,12 +1,16 @@
 """
 The home's humidifier and the Micro Leak Test.
 
-Control: a humidifier the add-on can switch is turned off for each try and
-turned back on only after the post-restore watch, so its fill can neither
-interrupt the test nor land in the reopen slug (a slug over the demand bar
-turns a real leak into "water in use"). A marker is written BEFORE it is
-turned off and cleared once it is confirmed back on; boot and the scheduler's
-minute loop turn back on any humidifier a marker says was left off.
+Hold: the add-on never switches the humidifier itself. It turns on
+``binary_sensor.water_monitor_leak_test_hold`` PAUSE_SETTLE_S before the valve
+closes and off once the post-restore watch is over, and an HA automation (the
+bundled blueprint, or the home's own) pauses the humidifier for that span — so
+its fill can neither interrupt the test nor land in the reopen slug (a slug
+over the demand bar turns a real leak into "water in use").
+
+Gaps (no hold, a running sensor set): a scheduled test waits for a gap in
+the humidifier's cycle that its own history says is long enough, and stops
+("Not run — humidifier started") if it starts anyway; the next gap is tried.
 
 Sensor: whether it ran while the valve was closed is recorded on the try's
 row. It explains an abort and earns a failed scheduled test its remaining
@@ -24,24 +28,38 @@ from typing import Any, Optional
 
 log = logging.getLogger(__name__)
 
-CONTROL_DOMAINS = ("humidifier", "switch")
+HOLD_ENTITY = "binary_sensor.water_monitor_leak_test_hold"
+_HOLD_ATTRS = {"friendly_name": "Water Monitor leak test hold",
+               "device_class": "running", "icon": "mdi:water-off"}
+# The blueprint lives in the repo; HA imports it from GitHub.
+BLUEPRINT_URL = ("https://github.com/kyleronan/Esp_water-monitor/blob/main/"
+                 "blueprints/automation/water_monitor/"
+                 "pause_humidifier_during_leak_tests.yaml")
 RUNNING_DOMAINS = ("humidifier", "binary_sensor", "sensor")
 DEFAULT_RUNNING_W: float = 10.0
-# A fill already under way when it is turned off has to stop before the
+# A fill already under way when the hold starts has to stop before the
 # add-on's own "water in use" check; the flow rate holds 10 s after flow ends.
 PAUSE_SETTLE_S: float = 20.0
-RESTORE_VERIFY_S: float = 5.0
-RESTORE_ATTEMPTS: int = 3
+# Gaps. An off blip under GAP_MERGE_S is part of the run around it; gaps are
+# learned from GAP_HISTORY_DAYS of HA history, near the hour of the test when
+# there are enough of them. A scheduled test looks for a gap for GAP_WAIT.
+GAP_MERGE_S: float = 60.0
+GAP_HISTORY_DAYS: int = 14
+GAP_MIN_SAMPLES: int = 10
+GAP_WAIT = timedelta(minutes=60)
+HUMIDIFIER_STARTED = "Not run — humidifier started"
+HUMIDIFIER_RUNNING = "Not run — humidifier was running"
+NO_GAP = "Not run — humidifier gave no long enough gap"
+
 # The longest try is ~36 min (settle + 30 min test + slack + 2 min reopen
-# watch); past this it is turned back on even mid-test.
-MAX_OFF = timedelta(minutes=45)
+# watch); past this the hold ends even mid-test.
+MAX_HOLD = timedelta(minutes=45)
 
 _UNKNOWN = ("unavailable", "unknown", "", None)
 
 
 @dataclass
 class HumidifierConfig:
-    entity: Optional[str]
     circuit: Optional[str]
     pause: bool
     running_entity: Optional[str]
@@ -59,14 +77,13 @@ def config_from_profile(prof) -> Optional[HumidifierConfig]:
     """The humidifier settings, or None when none are set."""
     if prof is None:
         return None
-    entity = (_col(prof, "humidifier_entity") or "").strip() or None
+    pause = bool(_col(prof, "humidifier_pause_for_tests") or 0)
     running = (_col(prof, "humidifier_running_entity") or "").strip() or None
-    if not entity and not running:
+    if not pause and not running:
         return None
     return HumidifierConfig(
-        entity=entity,
         circuit=_col(prof, "humidifier_circuit") or None,
-        pause=bool(_col(prof, "humidifier_pause_for_tests") or 0) and bool(entity),
+        pause=pause,
         running_entity=running,
         running_w=float(_col(prof, "humidifier_running_w") or DEFAULT_RUNNING_W))
 
@@ -104,41 +121,21 @@ def running_from_state(state: Optional[dict], running_w: float = DEFAULT_RUNNING
 class HumidifierTry:
     """What one leak-test try did to, and saw of, the humidifier."""
     cfg: HumidifierConfig
-    control: Optional[str] = None      # paused | was_off | failed | unavailable
+    control: Optional[str] = None      # held | unavailable (HA did not take it)
+    abort_on_run: bool = False         # gap mode: stop the test if it starts
+    running_now: Optional[bool] = None
     ran: Optional[bool] = None
     running_s: float = 0.0
     _last: Optional[datetime] = None
 
     def record(self, running: Optional[bool], at: datetime) -> None:
         """One reading while the valve is closed."""
+        self.running_now = running
         if running is not None:
             self.ran = bool(self.ran) or running
             if running and self._last is not None:
                 self.running_s += (at - self._last).total_seconds()
         self._last = at
-
-
-# ── the marker (home_profile.humidifier_hold_json) ───────────────────────────
-
-def read_hold(db: sqlite3.Connection) -> Optional[dict]:
-    try:
-        row = db.execute("SELECT humidifier_hold_json FROM home_profile "
-                         "WHERE id = 1").fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None or not row[0]:
-        return None
-    try:
-        hold = json.loads(row[0])
-        return hold if isinstance(hold, dict) and hold.get("entity") else None
-    except (TypeError, ValueError):
-        return None
-
-
-def write_hold(db: sqlite3.Connection, hold: Optional[dict]) -> None:
-    db.execute("UPDATE home_profile SET humidifier_hold_json = ? WHERE id = 1",
-               (json.dumps(hold) if hold else None,))
-    db.commit()
 
 
 def stamp_try(db: sqlite3.Connection, circuit: str, run_at: str,
@@ -153,100 +150,72 @@ def stamp_try(db: sqlite3.Connection, circuit: str, run_at: str,
     db.commit()
 
 
-# ── control ──────────────────────────────────────────────────────────────────
+# ── the hold sensor ──────────────────────────────────────────────────────────
 
 class HumidifierGuard:
-    """Turns the humidifier off for a try and always back on afterwards."""
+    """Publishes the hold sensor. A posted state is not a real entity: HA drops
+    it on restart, so the minute loop posts it again (an unchanged state fires
+    no trigger)."""
 
-    def __init__(self, ha, db: sqlite3.Connection, run_db, alert_manager=None):
+    def __init__(self, ha):
         self._ha = ha
-        self._db = db
-        self._run_db = run_db
-        self._am = alert_manager
-        self._warned_since: Optional[str] = None
+        self._held: Optional[tuple] = None          # (circuit, since)
+        # State and post change together, so a late minute-loop post can't
+        # overwrite a try's newer one.
+        self._lock = asyncio.Lock()
 
-    async def _state(self, entity: str) -> Optional[str]:
+    async def _post(self, on: bool) -> bool:
         try:
-            st = await self._ha.get_state(entity)
+            return bool(await self._ha.set_state(
+                HOLD_ENTITY, "on" if on else "off", dict(_HOLD_ATTRS)))
         except Exception as e:                              # noqa: BLE001
-            log.warning("humidifier state %s unreadable: %s", entity, e)
-            return None
-        s = (st or {}).get("state")
-        return None if s in _UNKNOWN else str(s)
+            log.warning("leak test hold %s not posted: %s", on, e)
+            return False
 
-    async def pause(self, cfg: HumidifierConfig, circuit: str) -> str:
-        """Turn it off if it is on. Returns the try's control status."""
-        prior = await self._state(cfg.entity)
-        if prior is None:
-            return "unavailable"
-        if prior == "off":
-            return "was_off"
-        # The marker goes first: a restart between the two must still find it.
-        await self._run_db(write_hold, self._db, {
-            "entity": cfg.entity, "prior": prior, "circuit": circuit,
-            "since": datetime.now(timezone.utc).isoformat()})
-        ok = False
-        try:
-            ok = await self._ha.turn_off(cfg.entity)
-        except Exception as e:                              # noqa: BLE001
-            log.warning("humidifier turn_off %s failed: %s", cfg.entity, e)
-        if not ok:
-            ok = await self._state(cfg.entity) == "off"
-        log.info("[%s] humidifier %s %s for the leak test", circuit, cfg.entity,
-                 "turned off" if ok else "could NOT be turned off")
-        return "paused" if ok else "failed"
+    async def hold(self, circuit: str) -> str:
+        """Start the hold for a try. Returns the try's control status."""
+        async with self._lock:
+            self._held = (circuit, datetime.now(timezone.utc))
+            ok = await self._post(True)
+        log.info("[%s] leak test hold %s", circuit, "on" if ok else "NOT posted")
+        return "held" if ok else "unavailable"
 
-    async def restore(self) -> bool:
-        """Turn back on whatever the marker says was left off. True = nothing
-        left to do; False = still off (the marker stays for the next go)."""
-        hold = await self._run_db(read_hold, self._db)
-        if not hold:
-            return True
-        entity = hold["entity"]
-        for attempt in range(RESTORE_ATTEMPTS):
-            now = await self._state(entity)
-            if now is None:
-                break                       # HA or the device is away: retry later
-            if now != "off":
-                await self._run_db(write_hold, self._db, None)
-                log.info("humidifier %s is back on", entity)
-                return True
-            try:
-                await self._ha.turn_on(entity)
-            except Exception as e:                          # noqa: BLE001
-                log.warning("humidifier turn_on %s failed: %s", entity, e)
-            await asyncio.sleep(RESTORE_VERIFY_S)
-        log.warning("humidifier %s is still off — will retry", entity)
+    async def release(self) -> None:
+        async with self._lock:
+            self._held = None
+            await self._post(False)
+
+    async def tick(self, running_circuits, enabled: bool) -> None:
+        """Minute loop: end a hold whose try is over or past MAX_HOLD, and
+        post the current state again while the hold is in use."""
+        if self._held is not None:
+            circuit, since = self._held
+            if (circuit not in running_circuits
+                    or datetime.now(timezone.utc) - since > MAX_HOLD):
+                await self.release()
+                return
+        async with self._lock:
+            if enabled or self._held is not None:
+                await self._post(self._held is not None)
+
+
+async def restore_left_off(ha, marker: str) -> bool:
+    """dev71 switched the humidifier itself and marked the one it had off. An
+    update mid-test can leave that marker behind: turn it back on. True = done,
+    drop the marker; False = try again next minute."""
+    try:
+        entity = json.loads(marker)["entity"]
+    except (TypeError, ValueError, KeyError):
+        return True
+    state = (await ha.get_state(entity) or {}).get("state")
+    if state in _UNKNOWN:
         return False
-
-    async def recover(self, running_circuits) -> None:
-        """Minute loop and boot: turn back on a humidifier left off by a try
-        that is no longer running, or by any try past MAX_OFF."""
-        hold = await self._run_db(read_hold, self._db)
-        if not hold:
-            return
-        try:
-            since = datetime.fromisoformat(hold.get("since"))
-        except (TypeError, ValueError):
-            since = None
-        overdue = since is None or datetime.now(timezone.utc) - since > MAX_OFF
-        if hold.get("circuit") in running_circuits and not overdue:
-            return
-        if await self.restore() or not overdue:
-            return
-        if self._am is not None and self._warned_since != hold.get("since"):
-            self._warned_since = hold.get("since")
-            try:
-                await self._am.fire(
-                    hold.get("circuit") or "main", "leak_test",
-                    title="Water Monitor — Humidifier still off",
-                    message=(f"The add-on turned off {hold['entity']} for a leak "
-                             "test and could not turn it back on. It keeps "
-                             "trying; check the humidifier."),
-                    notification_id="water_humidifier_still_off",
-                    critical=True)
-            except Exception as e:                          # noqa: BLE001
-                log.warning("humidifier still-off notice failed: %s", e)
+    if state == "off":
+        log.info("humidifier %s was left off by an earlier version — "
+                 "turning it on", entity)
+        await ha.turn_on(entity)
+        return False                        # the next minute confirms it
+    return True
 
 
 async def read_running(ha, cfg: HumidifierConfig) -> Optional[bool]:
@@ -260,25 +229,108 @@ async def read_running(ha, cfg: HumidifierConfig) -> Optional[bool]:
         return None
 
 
+# ── gaps ─────────────────────────────────────────────────────────────────────
+
+def gaps_from_history(entity: str, entries: list, running_w: float
+                      ) -> tuple:
+    """(gaps, last_run_end) from an HA history list: each complete off-gap
+    between two runs as (start, seconds), and when the last run ended."""
+    flags = [running_from_state({**e, "entity_id": entity}, running_w)
+             for e in entries]
+
+    def join(segs):                             # [running, start, end]
+        out: list = []
+        for r, t0, t1 in segs:
+            if out and out[-1][0] is r:
+                out[-1][2] = t1
+            else:
+                out.append([r, t0, t1])
+        return out
+
+    # Join equal readings first: a power sensor reports many short idle values
+    # in one gap, and only the whole off stretch says whether it is a blip.
+    segs = join((r, e["last_changed"], nxt["last_changed"])
+                for r, e, nxt in zip(flags, entries, entries[1:]))
+    for prev, m, nxt in zip(segs, segs[1:], segs[2:]):
+        if (m[0] is False and prev[0] is True and nxt[0] is True
+                and (m[2] - m[1]).total_seconds() < GAP_MERGE_S):
+            m[0] = True                         # an off blip inside a run
+    segs = join(segs)
+    gaps = [(m[1], (m[2] - m[1]).total_seconds())
+            for prev, m, nxt in zip(segs, segs[1:], segs[2:])
+            if m[0] is False and prev[0] is True and nxt[0] is True]
+    ends = [e["last_changed"] for e, prev, r in zip(entries[1:], flags, flags[1:])
+            if prev is True and r is False]
+    return gaps, (ends[-1] if ends else None)
+
+
+@dataclass
+class GapModel:
+    """How long the humidifier's off-gaps last, in seconds."""
+    gaps: list
+
+    def survive(self, t: float) -> float:
+        return sum(1 for g in self.gaps if g >= t) / len(self.gaps)
+
+    def start_now(self, off_for_s: float, need_s: float) -> bool:
+        """Start now only if the gap under way is at least as likely to last
+        the test as a gap that has just begun. Off longer than any gap seen =
+        it is idle, not between fills. When no gap seen fits the test, only an
+        idle humidifier will do."""
+        if off_for_s < GAP_MERGE_S:
+            off_for_s = 0.0                 # just begun
+        left = self.survive(off_for_s)
+        if left == 0:
+            return True
+        fits = self.survive(need_s)
+        return fits > 0 and self.survive(off_for_s + need_s) / left >= fits
+
+
+def model_from_gaps(gaps: list, hour: int, tz) -> Optional[GapModel]:
+    """Gaps that began within an hour of ``hour`` (local), or all of them when
+    those are too few. None = too little history."""
+    near = [d for t0, d in gaps
+            if min(abs(t0.astimezone(tz).hour - hour),
+                   24 - abs(t0.astimezone(tz).hour - hour)) <= 1]
+    pick = near if len(near) >= GAP_MIN_SAMPLES else [d for _, d in gaps]
+    return GapModel(pick) if len(pick) >= GAP_MIN_SAMPLES else None
+
+
+async def learn_gaps(ha, cfg: HumidifierConfig, now: datetime, tz) -> tuple:
+    """(GapModel or None, last_run_end or None) from the running sensor's HA
+    history. Never raises."""
+    try:
+        entries = await ha.get_history(
+            cfg.running_entity, now - timedelta(days=GAP_HISTORY_DAYS), now,
+            # A humidifier.* says it is running in an attribute, not its state.
+            with_attributes=cfg.running_entity.startswith("humidifier."))
+        gaps, last_end = gaps_from_history(cfg.running_entity, entries or [],
+                                           cfg.running_w)
+        return model_from_gaps(gaps, now.astimezone(tz).hour, tz), last_end
+    except Exception as e:                                  # noqa: BLE001
+        log.warning("humidifier history unreadable (%s) — no gap model", e)
+        return None, None
+
+
 def entity_choices(states: list, exclude: set) -> dict:
-    """Entities for the Settings pickers: what can be switched, and what can
-    say it is running (power sensors in W, humidifiers reporting action)."""
-    control, running = [], []
+    """Entities for the Settings picker of what can say it is running
+    (on/off sensors, power sensors in W, humidifiers reporting action)."""
+    running = []
     for s in states:
         eid = s.get("entity_id") or ""
-        if eid in exclude:
+        if eid in exclude or eid == HOLD_ENTITY:
             continue
         domain = eid.split(".", 1)[0]
         attrs = s.get("attributes") or {}
         item = {"entity_id": eid, "name": attrs.get("friendly_name") or eid}
-        if domain in CONTROL_DOMAINS:
-            control.append(item)
         if (domain == "binary_sensor"
                 or (domain == "humidifier" and "action" in attrs)
                 or (domain == "sensor" and attrs.get("unit_of_measurement") == "W")):
             running.append(item)
-    key = lambda e: e["entity_id"]                          # noqa: E731
-    return {"control": sorted(control, key=key), "running": sorted(running, key=key)}
+    # Anything named like a humidifier first, then by the name the list shows.
+    key = lambda e: ("humid" not in (e["entity_id"] + e["name"]).lower(),  # noqa: E731
+                     e["name"].lower(), e["entity_id"])
+    return {"running": sorted(running, key=key)}
 
 
 def explain(t: Any) -> Optional[str]:
@@ -287,6 +339,17 @@ def explain(t: Any) -> Optional[str]:
     control = t.get("humidifier_control")
     ran = t.get("humidifier_ran")
     category = (t.get("ui") or {}).get("category")
+    result = t.get("result") or ""
+    if result == HUMIDIFIER_STARTED:
+        return ("The humidifier started while the valve was closed, so the test "
+                "was stopped. A scheduled test tries again in the next gap, up "
+                "to three times in the hour.")
+    if result == HUMIDIFIER_RUNNING:
+        return ("The humidifier was running, so the valve was not closed. Run "
+                "the test once it stops.")
+    if result == NO_GAP:
+        return ("The humidifier never paused long enough for a test within the "
+                "hour; the test runs again at its next scheduled time.")
     if ran and category == "other":
         return ("The humidifier was running during this try, so its fill is "
                 "the likely water use.")
@@ -296,8 +359,9 @@ def explain(t: Any) -> Optional[str]:
                 "fails every try.")
     if ran:
         return "The humidifier was running during this try."
-    if control == "paused":
-        return "The humidifier was turned off for this test."
-    if control == "failed":
-        return "The humidifier could not be turned off for this test."
+    if control == "held":
+        return "Home Assistant was asked to pause the humidifier for this test."
+    if control == "unavailable":
+        return ("Home Assistant could not be asked to pause the humidifier for "
+                "this test.")
     return None

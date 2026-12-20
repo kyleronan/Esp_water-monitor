@@ -530,18 +530,19 @@ class AlertManager:
         )
 
     async def alert_leak_test_failed(self, circuit: str,
-                                      pressure_drop_psi: float,
+                                      pressure_drop_psi: Optional[float],
                                       circuit_name: str,
                                       note: str = "") -> None:
         from .units import convert_pressure
         _prep = await run_db(self._fire_prep_sync, circuit, "leak_test")
         uc = _prep["unit_context"]
-        val = convert_pressure(pressure_drop_psi, uc)
+        # None = not measured (it ended while the add-on was restarting).
+        drop = ("" if pressure_drop_psi is None else
+                f" of {convert_pressure(pressure_drop_psi, uc)} {uc['pressure_unit']}")
         await self.fire(
             circuit, "leak_test",
             title=f"🔴 Leak detected — {circuit_name}",
-            message=(f"Micro leak test detected pressure decay of "
-                     f"{val} {uc['pressure_unit']}. "
+            message=(f"Micro leak test detected pressure decay{drop}. "
                      "A slow leak may be present. Check the History page."
                      + (f" {note.strip()}" if note.strip() else "")),
             critical=True,
@@ -549,13 +550,15 @@ class AlertManager:
         )
 
     async def alert_leak_test_passed(self, circuit: str,
-                                      duration_min: float,
+                                      duration_min: Optional[float],
                                       circuit_name: str) -> None:
         await self.fire(
             circuit, "leak_test",
             title=f"✅ Leak test passed — {circuit_name}",
-            message=(f"No leak detected in {duration_min:.0f}-minute test. "
-                     "Pressure was stable throughout."),
+            message=("No leak detected"
+                     + (f" in {duration_min:.0f}-minute test. "
+                        if duration_min is not None else ". ")
+                     + "Pressure was stable throughout."),
         )
 
     async def alert_away_mode_on(self) -> None:

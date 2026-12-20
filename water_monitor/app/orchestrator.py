@@ -1847,10 +1847,10 @@ class Orchestrator:
     async def _recompute_leak_test_schedules(self) -> None:
         """Recompute next_run_at for every enabled leak-test schedule at boot.
 
-        Unconditional by design: one learn_best_hour pass per circuit is cheap,
-        it corrects a stale next_run_at (bad scheduler state, a timezone
-        change) before the scheduler polls, and the first run after boot is
-        deterministic. Unparsable values are logged and overwritten.
+        It corrects a stale next_run_at (bad scheduler state, a timezone
+        change) before the scheduler polls. Only a run that is still owed
+        survives it (restore_next_run). Unparsable values are logged and
+        overwritten.
         """
 
         for circuit_cfg in self._cfg.circuits:
@@ -1876,7 +1876,7 @@ class Orchestrator:
                                 circuit, prior_str)
 
             try:
-                await self._leak_test_scheduler._update_next_run(
+                await self._leak_test_scheduler.restore_next_run(
                     circuit, schedule)
             except Exception as e:
                 log.warning("[%s] startup next-run recompute failed: %s",

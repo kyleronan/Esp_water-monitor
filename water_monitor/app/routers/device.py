@@ -440,9 +440,14 @@ async def leaktest_abort(circuit: str, request: Request):
         if not ok:
             errors.append(f"Could not turn off leak test switch ({cfg.leak_test_switch})")
 
-    # Mark the scheduler as no longer running so is_running() clears immediately
-    if orch.leak_test_scheduler:
-        orch.leak_test_scheduler.cancel(circuit)
+    # A test HA could not stop is still running: keep following it.
+    sched = orch.leak_test_scheduler
+    if (sched and not errors and not sched.cancel(circuit)
+            and sched.is_running(circuit)):
+        return JSONResponse({
+            "status": "skipped",
+            "message": "The test had already finished. Its result is being saved.",
+        })
 
     # Firmware owns the valve restore decision — leak_test_restore_main checks
     # !fault_main before reopening, so a concurrent safety fault keeps the valve

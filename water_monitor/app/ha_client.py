@@ -416,6 +416,7 @@ class HaClient:
         out = []
         for e in entries:
             state = e.get("s") if "s" in e else e.get("state")
+            attrs = e.get("a") or e.get("attributes")
             ts_field = e.get("lu") if "lu" in e else e.get("last_updated")
             if ts_field is None:
                 continue
@@ -424,7 +425,8 @@ class HaClient:
             else:
                 ts = dt.datetime.fromisoformat(
                     str(ts_field).replace("Z", "+00:00"))
-            out.append({"state": state, "last_changed": ts})
+            out.append({"state": state, "last_changed": ts,
+                        **({"attributes": attrs} if attrs else {})})
         return out
 
     async def get_history(
@@ -433,8 +435,10 @@ class HaClient:
         start: dt.datetime,
         end: dt.datetime,
         significant_changes_only: bool = False,
+        with_attributes: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Fetch state history for one entity. Returns [{state, last_changed}].
+        """Fetch state history for one entity. Returns [{state, last_changed}],
+        plus ``attributes`` when asked for.
 
         `significant_changes_only` thins the series at the HA recorder — the 24h
         pressure chart passes True to avoid pulling a full 2 Hz run into memory; the
@@ -445,8 +449,8 @@ class HaClient:
             start_time=start.isoformat(),
             end_time=end.isoformat(),
             entity_ids=[entity_id],
-            minimal_response=True,
-            no_attributes=True,
+            minimal_response=not with_attributes,
+            no_attributes=not with_attributes,
             **extra,
         )
         return self._parse_history_entries((result or {}).get(entity_id, []))

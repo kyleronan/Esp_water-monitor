@@ -5,18 +5,24 @@
 Fixture labeling that survives a change in water supply, full booster-pump
 support, and a long run of accuracy work driven by audits of the add-on's
 stored events against raw Home Assistant history. (Shipped incrementally as
-dev1–dev71 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
+dev1–dev72 — dev7/dev8 and dev68 landed without a version bump; per-build detail is in
 git history.)
 
 ### New Features
 
-- **Humidifier and leak tests** — Settings → Fixtures & Softener → Humidifier.
-  If Home Assistant can switch your humidifier, it is turned off for each leak
-  test and back on afterwards (also after an aborted test or a restart, and
-  never off for more than 45 minutes). If HA only knows when it runs, each test
-  records that, and Leak Test History (Valve & Tests) explains an aborted or
-  failed test with it. A
-  failed test stays failed and still alerts (migration 20260913).
+- **Humidifier and leak tests** — Settings → Fixtures & Softener → Humidifier
+  offers two ways (dev72; the add-on no longer switches the humidifier itself):
+  *Wait for a gap in its cycle* — scheduled tests learn from the running
+  sensor's HA history how long it stays off, start in a gap long enough for the
+  test, and stop ("Not run — humidifier started") if it starts anyway, trying
+  the next gap within the hour. *Hold signal for an automation* — each test turns
+  on `binary_sensor.water_monitor_leak_test_hold` from 20 s before the valve
+  closes until 2 minutes after it reopens (45 minutes at most); the bundled
+  blueprint (or your own automation) pauses the humidifier and starts it again
+  afterwards, also after a restart. Leak Test History (Valve & Tests) explains
+  each test with it. A failed test stays failed and still alerts. If dev71's
+  pause was on, choose *Hold signal* again once the automation is set up
+  (migrations 20260913-14). The running-sensor list has a search box.
 - **New History page** — one date range (Today, 7 days, 30 days, 6 months,
   1 year, All or Custom, with ‹ › to step) drives the totals, the chart and the
   list together. Tap a bar or a day to open it, with Back to the range. Events
@@ -535,6 +541,11 @@ makes the add-on survive that.
 
 ### Bug Fixes
 
+- **Leak test results survive a restart, an Abort and a double click** — a test
+  the add-on restarted or updated during keeps its real result and alert instead
+  of reading "Stopped manually"; a retry still owed that night is kept, and no
+  second test is planned for the same day; Abort after a test has ended no
+  longer drops its alert; **Run now** twice starts one test (migration 20260915).
 - **A draw during a leak test is no longer reported as a leak** — when pressure
   holds steady and then drops all at once, a fixture opened. The test shows as
   "Aborted — water in use" and a scheduled one tries again 15 minutes later, up

@@ -201,13 +201,14 @@ CREATE TABLE IF NOT EXISTS home_profile (
     -- says it lacks is never named by the auto tiers and leaves the label
     -- pickers. water_softener is NOT kept here: it follows has_water_softener.
     fixture_presence               TEXT,
-    -- Humidifier (migration 20260913). humidifier_entity (humidifier.* or
-    -- switch.*) is turned off for each leak-test try on humidifier_circuit
-    -- when humidifier_pause_for_tests is set. humidifier_running_entity says
-    -- when it runs: humidifier.* action, binary_sensor.*, or a power sensor.*
-    -- above humidifier_running_w. humidifier_hold_json is written BEFORE the
-    -- add-on turns it off and cleared once it is back on, so a restart finds
-    -- one left off and turns it back on.
+    -- Humidifier (migration 20260913). humidifier_pause_for_tests: 1 = leak-test
+    -- tries on humidifier_circuit post the hold sensor an HA automation pauses
+    -- it by; 0 = scheduled tests wait for a gap in its cycle (needs the running
+    -- sensor). humidifier_running_entity says when it runs: humidifier.* action,
+    -- binary_sensor.*, or a power sensor.* above humidifier_running_w.
+    -- dev71 switched the humidifier itself: humidifier_entity is unused since
+    -- (cleared by 20260914), and humidifier_hold_json only names one dev71 left
+    -- off, which the scheduler turns back on.
     humidifier_entity              TEXT,
     humidifier_circuit             TEXT,
     humidifier_pause_for_tests     INTEGER NOT NULL DEFAULT 0,
@@ -1245,6 +1246,11 @@ CREATE TABLE IF NOT EXISTS leak_test_schedule (
     last_run_at             TIMESTAMP,
     last_result             TEXT,
     next_run_at             TIMESTAMP,
+    -- Kept across an add-on restart (migration 20260915): the test under way
+    -- {run_at, triggered_by}, until its alert is out; and the run still owed
+    -- tonight {at, first, tries, leak}.
+    active_test_json        TEXT,
+    retry_json              TEXT,
     updated_at              TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
